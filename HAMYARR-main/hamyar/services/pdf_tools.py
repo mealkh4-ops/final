@@ -40,15 +40,54 @@ def split_pdf(pdf_path, output_path, start_page, end_page):
     return output_path
 
 
+
 def pdf_to_images(pdf_path, output_dir):
     from pdf2image import convert_from_path
-    reader=_validate(pdf_path)
-    paths=[]
-    for page_no in range(1,len(reader.pages)+1):
-        images=convert_from_path(pdf_path,dpi=130,first_page=page_no,last_page=page_no)
-        if not images: continue
-        path=os.path.join(output_dir,f"page_{page_no}.jpg")
-        images[0].save(path,"JPEG",quality=85)
-        images[0].close()
-        paths.append(path)
-    return paths
+
+    reader = _validate(pdf_path)
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    zip_path = os.path.join(output_dir, "pdf_images.zip")
+
+    with zipfile.ZipFile(
+        zip_path,
+        "w",
+        compression=zipfile.ZIP_DEFLATED
+    ) as zip_file:
+
+        for page_no in range(1, len(reader.pages) + 1):
+
+            images = convert_from_path(
+                pdf_path,
+                dpi=130,
+                first_page=page_no,
+                last_page=page_no,
+                fmt="jpeg"
+            )
+
+            if not images:
+                continue
+
+            image_name = f"page_{page_no}.jpg"
+            image_path = os.path.join(output_dir, image_name)
+
+            try:
+                images[0].save(
+                    image_path,
+                    "JPEG",
+                    quality=85
+                )
+
+                zip_file.write(
+                    image_path,
+                    arcname=image_name
+                )
+
+            finally:
+                images[0].close()
+
+            os.remove(image_path)
+
+    return zip_path
+
