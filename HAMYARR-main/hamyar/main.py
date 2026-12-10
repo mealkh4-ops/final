@@ -421,7 +421,7 @@ def handle_callback(cb):
         elif action=="pdf2img":
             db.set_state(chat_id,"pdf2img_wait",{}); send(chat_id,f"فایل PDF را ارسال کنید؛ سقف پردازش {config.MAX_PDF_PAGES} صفحه است.")
         elif action=="translate":
-            db.set_state(chat_id,"translate_wait",{}); send(chat_id,"متن موردنظر برای ترجمه را ارسال کنید. متن دارای واژه رکیک ترجمه نخواهد شد.")
+            db.set_state(chat_id,"translate_wait",{}); send(chat_id,"متن موردنظر برای ترجمه را ارسال کنید.")
         return
     if admin or (payment_admin and (data.startswith("a:payok:") or data.startswith("a:payno:"))):
         if data=="a:home": admin_menu(chat_id,msg_id); return
@@ -444,12 +444,74 @@ def handle_callback(cb):
                 b=[[{"text":f,"callback_data":f"a:field:{f}"}] for f in db.FIELDS]
                 edit_message(chat_id,msg_id,"رشته را انتخاب کنید:",b)
             else:
-                p["field"]=""; db.set_state(chat_id,"admin_subject",p); send(chat_id,"نام درس را ارسال کنید:")
+                p["field"]=""
+                db.set_state(chat_id,"admin_catmode",p)
+                edit_message(chat_id,msg_id,"دسته جدید می‌سازید یا به دسته قبلی فایل اضافه می‌کنید؟",[
+                    [{"text":"➕ ایجاد دسته جدید","callback_data":"a:catmode:new"}],
+                    [{"text":"📂 افزودن به دسته موجود","callback_data":"a:catmode:existing"}],
+                    [{"text":"🏠 پنل مدیریت","callback_data":"a:home"}]
+                ])
             return
         if data.startswith("a:field:"):
             field=data.split(":",2)[2]; act,p=db.get_state(chat_id)
             if field not in db.FIELDS: return
-            p["field"]=field; db.set_state(chat_id,"admin_subject",p); send(chat_id,"نام درس را ارسال کنید:"); return
+            p["field"]=field
+            db.set_state(chat_id,"admin_catmode",p)
+            edit_message(chat_id,msg_id,"دسته جدید می‌سازید یا به دسته قبلی فایل اضافه می‌کنید؟",[
+                [{"text":"➕ ایجاد دسته جدید","callback_data":"a:catmode:new"}],
+                [{"text":"📂 افزودن به دسته موجود","callback_data":"a:catmode:existing"}],
+                [{"text":"🏠 پنل مدیریت","callback_data":"a:home"}]
+            ]); return
+        if data.startswith("a:catmode:"):
+            mode=data.split(":",2)[2]; act,p=db.get_state(chat_id)
+            if act!="admin_catmode" or mode not in ("new","existing"): return
+            if mode=="new":
+                db.set_state(chat_id,"admin_subject",p)
+                send(chat_id,"نام درس را ارسال کنید:")
+            else:
+                subjects=db.list_subjects(p["kind"],p["grade"],p.get("field", ""))
+                if not subjects:
+                    db.set_state(chat_id,"admin_subject",p)
+                    send(chat_id,"هنوز دسته‌ای برای این پایه و رشته وجود ندارد. نام درس جدید را ارسال کنید:")
+                    return
+                p["subjects"]=subjects; db.set_state(chat_id,"admin_pick_subject",p)
+                buttons=[[{"text":s,"callback_data":f"a:catsub:{i}"}] for i,s in enumerate(subjects)]
+                buttons.append([{"text":"➕ درس جدید","callback_data":"a:catnewsubject"}])
+                edit_message(chat_id,msg_id,"درس موردنظر را انتخاب کنید:",buttons)
+            return
+        if data=="a:catnewsubject":
+            act,p=db.get_state(chat_id)
+            if act!="admin_pick_subject": return
+            db.set_state(chat_id,"admin_subject",p); send(chat_id,"نام درس جدید را ارسال کنید:"); return
+        if data.startswith("a:catsub:"):
+            act,p=db.get_state(chat_id)
+            if act!="admin_pick_subject": return
+            try: subject=p["subjects"][int(data.split(":")[2])]
+            except (ValueError,IndexError,KeyError): return
+            p["subject"]=subject
+            chapters=db.list_chapters(p["kind"],p["grade"],p.get("field", ""),subject)
+            if not chapters:
+                db.set_state(chat_id,"admin_chapter",p); send(chat_id,"برای این درس هنوز فصلی ثبت نشده؛ نام فصل را ارسال کنید:"); return
+            p["chapters"]=chapters; db.set_state(chat_id,"admin_pick_chapter",p)
+            buttons=[[{"text":ch,"callback_data":f"a:catch:{i}"}] for i,ch in enumerate(chapters)]
+            buttons.append([{"text":"➕ فصل جدید","callback_data":"a:catnewchapter"}])
+            edit_message(chat_id,msg_id,"فصل موردنظر را انتخاب کنید:",buttons); return
+        if data=="a:catnewchapter":
+            act,p=db.get_state(chat_id)
+            if act!="admin_pick_chapter": return
+            db.set_state(chat_id,"admin_chapter",p); send(chat_id,"نام فصل جدید را ارسال کنید:"); return
+        if data.startswith("a:catch:"):
+            act,p=db.get_state(chat_id)
+            if act!="admin_pick_chapter": return
+            try: p["chapter"]=p["chapters"][int(data.split(":")[2])]
+            except (ValueError,IndexError,KeyError): return
+            db.set_state(chat_id,"admin_file",p)
+            send_inline(chat_id,"دسته انتخاب شد. PDFها را یکی‌یکی ارسال کنید؛ برای پایان دکمه زیر را بزنید.",[[{"text":"✅ پایان افزودن فایل‌ها","callback_data":"a:adddone"}]])
+            return
+        if data=="a:adddone":
+            act,p=db.get_state(chat_id)
+            if act not in ("admin_file",): return
+            db.clear_state(chat_id); send(chat_id,"✅ ثبت فایل‌ها به پایان رسید."); admin_menu(chat_id); return
         if data=="a:manage":
             b=[[{"text":"درسنامه","callback_data":"a:manage:note"}],[{"text":"نمونه‌سؤال","callback_data":"a:manage:sample"}]]
             edit_message(chat_id,msg_id,"نوع محتوا:",b); return
@@ -647,14 +709,29 @@ def handle_message(m):
     if action=="admin_subject" and is_admin(cid) and txt:
         payload["subject"]=txt; db.set_state(cid,"admin_chapter",payload); send(cid,"نام فصل را ارسال کنید:"); return
     if action=="admin_chapter" and is_admin(cid) and txt:
-        payload["chapter"]=txt; db.set_state(cid,"admin_file",payload); send(cid,"فایل PDF درسنامه/نمونه‌سؤال را ارسال کنید:"); return
+        payload["chapter"]=txt; db.set_state(cid,"admin_file",payload)
+        send_inline(cid,"دسته آماده شد. PDFها را یکی‌یکی ارسال کنید؛ برای پایان دکمه زیر را بزنید.",[[{"text":"✅ پایان افزودن فایل‌ها","callback_data":"a:adddone"}]])
+        return
     if action=="admin_file" and is_admin(cid) and m.get("document"):
         doc=m["document"]
         if "pdf" not in (doc.get("mime_type") or "").lower(): send(cid,"فقط فایل PDF ارسال کنید."); return
-        payload["file_id"]=doc["file_id"]; db.set_state(cid,"admin_title",payload); send(cid,"عنوان محتوا را ارسال کنید:"); return
+        payload["file_id"]=doc["file_id"]
+        filename=doc.get("file_name") or ""
+        payload["suggested_title"]=os.path.splitext(filename)[0] or "فایل جدید"
+        db.set_state(cid,"admin_title",payload)
+        send(cid,"عنوان این PDF را ارسال کنید (یا نام پیشنهادی فایل را تأیید/کپی کنید):\n"+payload["suggested_title"])
+        return
     if action=="admin_title" and is_admin(cid) and txt:
-        db.add_note(txt,payload["kind"],payload["grade"],payload.get("field",""),payload["file_id"],"document",cid,payload.get("subject",""),payload.get("chapter",""))
-        db.clear_state(cid); send(cid,"✅ محتوا ثبت شد."); admin_menu(cid); return
+        title=txt.strip()
+        if not title: send(cid,"عنوان نمی‌تواند خالی باشد."); return
+        db.add_note(title,payload["kind"],payload["grade"],payload.get("field",""),payload["file_id"],"document",cid,payload.get("subject",""),payload.get("chapter",""))
+        payload.pop("file_id",None); payload.pop("suggested_title",None)
+        db.set_state(cid,"admin_file",payload)
+        send_inline(cid,"✅ فایل به دسته اضافه شد. می‌توانید PDF بعدی را ارسال کنید؛ حتی می‌توانید بعداً از مسیر «افزودن به دسته موجود» ادامه دهید.",[[{"text":"✅ پایان افزودن فایل‌ها","callback_data":"a:adddone"}]])
+        return
+    if action=="admin_file" and is_admin(cid) and txt:
+        send(cid,"در انتظار فایل PDF هستم. برای پایان افزودن، دکمه «پایان افزودن فایل‌ها» را بزنید.")
+        return
     if txt:
         send(cid,"برای استفاده از همیار، از دکمه‌های منو استفاده کنید. پیام‌های خارج از منو پردازش نمی‌شوند.")
         return
