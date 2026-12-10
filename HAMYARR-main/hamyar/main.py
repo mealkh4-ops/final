@@ -153,9 +153,45 @@ def finish_job(chat_id,event):
             db.clear_state(chat_id)
 
 
+def is_authenticated(user):
+    """Registration is complete only after a valid account profile is selected."""
+    if not user:
+        return False
+    user_type = user["user_type"]
+    if user_type == "free":
+        return True
+    if user_type != "student":
+        return False
+    grade = user["grade"] or ""
+    if grade not in db.GRADES:
+        return False
+    if grade in db.SECOND_GRADES:
+        return (user["field"] or "") in db.FIELDS
+    return True
+
+
+def has_purchased(chat_id):
+    """Whether the user has ever had an approved subscription purchase."""
+    try:
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM payments WHERE chat_id=? AND status='approved' LIMIT 1",
+                (chat_id,)
+            ).fetchone()
+        if row:
+            return True
+    except Exception:
+        pass
+    # Backward-compatible fallback for subscriptions activated without a payment row.
+    try:
+        return bool(db.get_subscription_expiry(chat_id))
+    except Exception:
+        return False
+
+
 def main_menu(chat_id,msg_id=None):
     user=db.get_user(chat_id)
-    if not user: return start_flow(chat_id,msg_id)
+    if not is_authenticated(user): return start_flow(chat_id,msg_id)
     student=user["user_type"]=="student"
     active=db.check_subscription(chat_id)
     rows=[]
@@ -166,10 +202,12 @@ def main_menu(chat_id,msg_id=None):
     else:
         rows.append([{"text":"🛠 ابزارها","callback_data":"m:tools"}])
     rows += [[{"text":"🌱 انگیزشی","callback_data":"m:motivation"}],
-             [{"text":"⏳ روزشمار","callback_data":"m:countdown"}],
-             [{"text":"👥 دعوت از دوستان","callback_data":"m:invite"}],
-             [{"text":"💳 پرداخت اشتراک","callback_data":"m:payment"}],
-             [{"text":"👤 پروفایل","callback_data":"m:profile"}]]
+             [{"text":"⏳ روزشمار","callback_data":"m:countdown"}]]
+    if has_purchased(chat_id):
+        rows.append([{"text":"👥 دعوت از دوستان","callback_data":"m:invite"}])
+    if not active:
+        rows.append([{"text":"💳 خرید اشتراک","callback_data":"m:payment"}])
+    rows.append([{"text":"👤 پروفایل","callback_data":"m:profile"}])
     text="🏠 منوی اصلی همیار\n\n"+("حساب دانش‌آموزی" if student else "حساب کاربر آزاد")
     if student and not active:
         text+="\n\n🔒 برای فعال‌شدن درسنامه، نمونه‌سؤالات و ابزارها، اشتراک یک‌ماهه تهیه کنید."
@@ -311,7 +349,6 @@ def handle_callback(cb):
     api("answerCallbackQuery",callback_query_id=cb.get("id"))
     user=db.get_user(chat_id); admin=is_admin(chat_id)
     payment_admin=(chat_id==get_payment_admin_id() and get_payment_admin_id()!=0)
-    if data=="m:home": cancel_job(chat_id); main_menu(chat_id,msg_id); return
     if data.startswith("reg:type:"):
         kind=data.split(":",2)[2]
         if kind=="free":
@@ -334,11 +371,26 @@ def handle_callback(cb):
         field=data.split(":",2)[2]
         if field not in db.FIELDS: return
         db.update_user(chat_id,field=field); main_menu(chat_id,msg_id); return
+
+    # Block all non-registration callbacks until onboarding is complete.
+    if not admin and not is_authenticated(db.get_user(chat_id)):
+        start_flow(chat_id,msg_id)
+        return
+
+    if data=="m:home": cancel_job(chat_id); main_menu(chat_id,msg_id); return
     if data=="p:receipt":
+        if db.check_subscription(chat_id):
+            main_menu(chat_id,msg_id)
+            return
         db.set_state(chat_id,"receipt_wait",{})
         send(chat_id,"تصویر فیش پرداخت را ارسال کنید. برای لغو، منوی اصلی را بزنید.")
         return
-    if data=="m:payment": payment_menu(chat_id,msg_id); return
+    if data=="m:payment":
+        if db.check_subscription(chat_id):
+            main_menu(chat_id,msg_id)
+            return
+        payment_menu(chat_id,msg_id)
+        return
     if data=="m:profile":
         if not user: return start_flow(chat_id,msg_id)
         exp=db.get_subscription_expiry(chat_id)
@@ -357,6 +409,10 @@ def handle_callback(cb):
     if data in ("m:lessons","m:samples"):
         show_content(chat_id,msg_id,"note" if data=="m:lessons" else "sample"); return
     if data=="m:invite":
+        if not has_purchased(chat_id):
+            send(chat_id,"🔒 امکان دعوت از دوستان پس از اولین خرید اشتراک فعال می‌شود.")
+            main_menu(chat_id)
+            return
         link=f"https://splus.ir/{config.BOT_USERNAME}?start=ref_{chat_id}"
         total,purchased,credit=db.get_referral_stats(chat_id)
         send(chat_id,f"👥 لینک دعوت شما:\n{link}\n\nدعوت‌شده: {total}\nخریدار: {purchased}\nاعتبار: {credit:,} تومان")
@@ -619,12 +675,15 @@ def handle_message(m):
         if len(parts)>1 and parts[1].startswith("ref_"):
             try: db.add_referral(int(parts[1][4:]),cid)
             except ValueError: pass
-        if user["user_type"] not in ("student","free") or (not user["grade"] and user["user_type"]=="student"):
+        if not is_admin(cid) and not is_authenticated(user):
             start_flow(cid); return
         main_menu(cid); return
     if txt in ("🏠 منوی اصلی","منوی اصلی","/menu","/cancel"):
         cancel_job(cid); main_menu(cid); return
     if is_admin(cid) and txt=="/admin": admin_menu(cid); return
+    if not is_admin(cid) and not is_authenticated(user):
+        start_flow(cid)
+        return
     action,payload=db.get_state(cid)
     if action=="receipt_wait":
         doc=m.get("document"); photos=m.get("photo")
