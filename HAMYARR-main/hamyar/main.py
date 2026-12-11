@@ -13,7 +13,25 @@ import database as db
 from services.image_tools import images_to_pdf
 from services.pdf_tools import merge_pdfs, split_pdf, pdf_to_images
 from services.translate_tool import translate_text
+from requests.adapters import HTTPAdapter
 
+HTTP_LOCAL = threading.local()
+
+def http_session():
+    session = getattr(HTTP_LOCAL, "session", None)
+
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(
+            pool_connections=10,
+            pool_maxsize=10,
+            max_retries=0
+        )
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        HTTP_LOCAL.session = session
+
+    return session
 API_BASE=f"https://api.splus.ir/bot{config.BOT_TOKEN}"
 app=Flask(__name__)
 UPDATE_POOL=ThreadPoolExecutor(max_workers=max(8,config.UPDATE_WORKERS),thread_name_prefix="updates")
