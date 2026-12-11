@@ -4,11 +4,13 @@ Install: pip install "psycopg[binary]>=3.2,<4"
 """
 import json
 import os
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import psycopg
+from psycopg_pool import ConnectionPool
 
 class HybridRow(dict):
     """Dict-like row that also supports SQLite-style numeric indexing."""
@@ -33,6 +35,32 @@ GRADES = ["هفتم", "هشتم", "نهم", "دهم", "یازدهم", "دواز�
 FIELDS = ["علوم تجربی", "ریاضی فیزیک", "علوم انسانی"]
 SECOND_GRADES = ["دهم", "یازدهم", "دوازدهم"]
 DATABASE_URL = os.getenv("DATABASE_URL")
+_POOL = None
+_POOL_LOCK = threading.Lock()
+
+
+def _get_pool():
+    """Create one shared pool per process; connections are reused across queries."""
+    global _POOL
+    if _POOL is None:
+        with _POOL_LOCK:
+            if _POOL is None:
+                if not DATABASE_URL:
+                    raise RuntimeError("DATABASE_URL تنظیم نشده است؛ آدرس اتصال Neon را در متغیرهای محیطی قرار دهید.")
+                _POOL = ConnectionPool(
+                    conninfo=DATABASE_URL,
+                    min_size=1,
+                    max_size=10,
+                    timeout=15,
+                    kwargs={
+                        "row_factory": hybrid_row_factory,
+                        "connect_timeout": 10,
+                        "application_name": "hamyar-bot",
+                    },
+                    open=False,
+                )
+                _POOL.open(wait=True, timeout=20)
+    return _POOL
 
 
 def now_tehran():
@@ -41,15 +69,18 @@ def now_tehran():
 
 @contextmanager
 def connect():
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL تنظیم نشده است؛ آدرس اتصال Neon را در متغیرهای محیطی قرار دهید.")
-    conn = psycopg.connect(DATABASE_URL, row_factory=hybrid_row_factory, connect_timeout=15,
-                           application_name="hamyar-bot")
-    try:
-        with conn:
-            yield conn
-    finally:
-        conn.close()
+    """Borrow a pooled Neon connection and return it for reuse after the transaction."""
+    pool = _get_pool()
+    with pool.connection() as conn:
+        yield conn
+
+
+def close_pool():
+    """Gracefully close the pool when the process shuts down."""
+    global _POOL
+    if _POOL is not None:
+        _POOL.close()
+        _POOL = None
 
 
 def init_db():
