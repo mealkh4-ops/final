@@ -19,6 +19,10 @@ class HybridRow(dict):
 
 
 def hybrid_row_factory(cursor):
+    # DDL/DML statements without RETURNING have no result columns.
+    # Psycopg still asks the row factory for a maker, so handle that case.
+    if cursor.description is None:
+        return lambda values: None
     columns = [column.name for column in cursor.description]
     return lambda values: HybridRow(zip(columns, values))
 
