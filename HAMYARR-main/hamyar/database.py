@@ -28,6 +28,10 @@ def hybrid_row_factory(cursor):
 
 
 TEHRAN = ZoneInfo("Asia/Tehran")
+# Public constants used by main.py for student authentication and grade selection.
+GRADES = ["هفتم", "هشتم", "نهم", "دهم", "یازدهم", "دوازدهم"]
+FIELDS = ["علوم تجربی", "ریاضی فیزیک", "علوم انسانی"]
+SECOND_GRADES = ["دهم", "یازدهم", "دوازدهم"]
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 
