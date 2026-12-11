@@ -51,7 +51,7 @@ def health(): return {"status":"ok","service":"hamyar"},200
 
 def api(method, **params):
     try:
-        r=requests.post(f"{API_BASE}/{method}",json=params,timeout=(10,60))
+        r=http_session().post(f"{API_BASE}/{method}",json=params,timeout=(10,60))
         r.raise_for_status(); data=r.json()
         if not data.get("ok"): print(f"[API {method}] {data}",flush=True)
         return data
@@ -88,7 +88,7 @@ def send_doc(chat_id,path,caption=None,reply_to=None):
             data={"chat_id":chat_id}
             if caption: data["caption"]=caption
             if reply_to: data["reply_to_message_id"]=reply_to
-            r=requests.post(f"{API_BASE}/sendDocument",data=data,files={"document":f},timeout=(15,180))
+            r=http_session().post(f"{API_BASE}/sendDocument",data=data,files={"document":f},timeout=(15,180))
             r.raise_for_status(); return r.json()
     except Exception as e: print(f"[SEND DOCUMENT] {e}",flush=True); return {"ok":False}
 
@@ -99,7 +99,7 @@ def send_photo(chat_id,path,caption=None,reply_to=None):
             data={"chat_id":chat_id}
             if caption: data["caption"]=caption
             if reply_to: data["reply_to_message_id"]=reply_to
-            r=requests.post(f"{API_BASE}/sendPhoto",data=data,files={"photo":f},timeout=(15,120))
+            r=http_session().post(f"{API_BASE}/sendPhoto",data=data,files={"photo":f},timeout=(15,120))
             r.raise_for_status(); return r.json()
     except Exception as e: print(f"[SEND PHOTO] {e}",flush=True); return {"ok":False}
 
@@ -109,7 +109,7 @@ def send_video(chat_id,path,caption=None):
         with open(path,"rb") as f:
             data={"chat_id":chat_id}
             if caption: data["caption"]=caption
-            r=requests.post(f"{API_BASE}/sendVideo",data=data,files={"video":f},timeout=(15,180))
+            r=http_session().post(f"{API_BASE}/sendVideo",data=data,files={"video":f},timeout=(15,180))
             r.raise_for_status(); return r.json()
     except Exception as e: print(f"[SEND VIDEO] {e}",flush=True); return {"ok":False}
 
@@ -125,7 +125,7 @@ def download_file(file_id,dest):
     url=get_file_url(file_id)
     if not url: return False
     try:
-        with requests.get(url,stream=True,timeout=(15,180)) as r:
+        with http_session().get(url,stream=True,timeout=(15,180)) as r:
             r.raise_for_status(); total=0
             with open(dest,"wb") as f:
                 for chunk in r.iter_content(1024*64):
