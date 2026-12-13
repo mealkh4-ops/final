@@ -2,7 +2,7 @@
 
 این پوشه نسخه مهاجرتی پروژه Python همیار است. هسته ربات، ثبت‌نام، منوها، اشتراک، ثبت فیش و تأیید/رد آن، دسته‌بندی محتوا، پیام انگیزشی، روزشمار، دعوت، ثبت رویدادها و داشبورد مدیر به Worker و D1 منتقل شده‌اند.
 
-> **محدودیت صادقانه نسخه:** کتابخانه‌های اصلی Python (`pypdf`, `pdf2image`, `Pillow`, `translators`) مستقیماً در Cloudflare Workers اجرا نمی‌شوند. عملیات ادغام PDF، تقطیع PDF، عکس به PDF، PDF به تصویر و ترجمه در این پروژه از طریق آداپتورهای `PROCESSOR_URL` و `TRANSLATE_URL` فراخوانی می‌شوند. تا زمانی که این دو سرویس سازگار را تنظیم نکنید، آن عملیات در دسترس نیستند. هیچ پردازشگری به‌صورت ساختگی داخل Worker شبیه‌سازی نشده است.
+> **وضعیت ابزارها در این نسخه:** ادغام PDF، تقطیع PDF و تبدیل عکس‌های JPG/PNG به PDF مستقیماً داخل Worker با `pdf-lib` انجام می‌شوند. ترجمه متن به‌صورت پیش‌فرض از MyMemory استفاده می‌کند و برای آن کلید جداگانه‌ای لازم نیست؛ این سرویس عمومی ممکن است محدودیت نرخ/دسترس‌پذیری داشته باشد. تبدیل PDF به تصاویر JPG با ConvertAPI انجام می‌شود و فقط برای این قابلیت باید کلید `CONVERTAPI_SECRET` ثبت شود. دریافت فایل از سروش با `getFile` و ارسال خروجی با آپلود multipart انجام می‌شود.
 
 ## 1) ساخت D1
 
@@ -39,7 +39,7 @@ wrangler secret put CARD_HOLDER
 ```bash
 wrangler secret put ADMIN_PAY_ID
 wrangler secret put WEBHOOK_SECRET
-wrangler secret put PROCESSOR_TOKEN
+wrangler secret put CONVERTAPI_SECRET
 ```
 
 `ADMIN_ID` شناسه عددی مدیر اصلی در پیام‌رسان است. `ADMIN_DASHBOARD_KEY` یک رمز طولانی و تصادفی برای پنل وب است.
@@ -48,26 +48,8 @@ wrangler secret put PROCESSOR_TOKEN
 
 در `wrangler.toml` مقدارهای زیر را تغییر دهید: `BOT_USERNAME`, `SUBSCRIPTION_PRICE`, `SUBSCRIPTION_DAYS`, `REFERRAL_BONUS`, `MAX_UPLOAD_MB`, `MAX_PDF_PAGES`, `SUPPORT_USERNAME`.
 
-برای ترجمه، `TRANSLATE_URL` باید آدرس یک سرویس HTTP سازگار با LibreTranslate باشد. برای پردازش فایل، `PROCESSOR_URL` باید endpoint سرویس پردازش فایل باشد.
+ترجمه به‌صورت پیش‌فرض از MyMemory استفاده می‌کند. برای جایگزینی آن با سرویس اختصاصی، می‌توان `TRANSLATE_URL` را به‌عنوان متغیر Worker تعریف کرد. برای قابلیت PDF به عکس، از پنل ConvertAPI یک Secret دریافت و با دستور `wrangler secret put CONVERTAPI_SECRET` ثبت کنید. سایر ابزارهای PDF داخل خود Worker اجرا می‌شوند و به سرویس پردازش جداگانه نیاز ندارند.
 
-قرارداد درخواست پردازشگر:
-
-```json
-{
-  "action": "merge | img2pdf | split | pdf2img",
-  "chat_id": "شناسه چت",
-  "payload": { "files": [{"file_id":"...","type":"document"}] },
-  "bot_token": "توکن ربات"
-}
-```
-
-پردازشگر باید فایل‌ها را از API سروش دریافت کند و نتیجه را با این ساختار برگرداند:
-
-```json
-{"ok":true,"file_id":"شناسه فایل آپلودشده در سروش","caption":"فایل آماده شد"}
-```
-
-در محیط واقعی، بهتر است به‌جای ارسال `bot_token` در body، از secret مشترک `PROCESSOR_TOKEN` و اعتبارسنجی سمت پردازشگر استفاده شود؛ کد فعلی برای سازگاری اولیه، `PROCESSOR_TOKEN` را در هدر Authorization می‌فرستد.
 
 ## 4) استقرار
 
@@ -107,7 +89,7 @@ wrangler deploy
 
 ## 8) فایل‌ها
 
-- `src/index.js`: Worker و منطق ربات
+- `src/index.js`: Worker، منطق ربات و ابزارهای پردازش فایل
 - `migrations/0001_init.sql`: جداول D1 و پیام‌های انگیزشی اولیه
 - `public/index.html`: داشبورد مدیریت
 - `wrangler.toml`: تنظیمات استقرار و اتصال D1

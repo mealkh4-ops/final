@@ -29,5 +29,4 @@ MAX_UPLOAD_MB = "40"
 MAX_PDF_PAGES = "300"
 SUPPORT_USERNAME = "support"
 # Optional processor for PDF/image jobs; do not put secret values here.
-PROCESSOR_URL = ""
-TRANSLATE_URL = ""
+
