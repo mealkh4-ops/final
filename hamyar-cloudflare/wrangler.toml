@@ -1,0 +1,33 @@
+name = "hamyar-bot"
+main = "src/index.js"
+compatibility_date = "2026-12-13"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[triggers]
+crons = ["* * * * *", "0 4 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "hamyar-db"
+database_id = "PUT_D1_DATABASE_ID_HERE"
+migrations_dir = "migrations"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[vars]
+BOT_USERNAME = "hamyarr_bot"
+SUBSCRIPTION_PRICE = "99000"
+SUBSCRIPTION_DAYS = "30"
+REFERRAL_BONUS = "50000"
+MIN_WITHDRAW = "100000"
+MAX_UPLOAD_MB = "40"
+MAX_PDF_PAGES = "300"
+SUPPORT_USERNAME = "support"
+# Optional processor for PDF/image jobs; do not put secret values here.
+PROCESSOR_URL = ""
+TRANSLATE_URL = ""
