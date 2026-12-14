@@ -12,7 +12,7 @@ crons = ["* * * * *", "0 4 * * *"]
 [[d1_databases]]
 binding = "DB"
 database_name = "hamyar-db"
-database_id = "PUT_D1_DATABASE_ID_HERE"
+database_id = "4df72836-dedc-493c-b8c5-7bcfb3a730c3"
 migrations_dir = "migrations"
 
 [assets]
