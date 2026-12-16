@@ -29,7 +29,7 @@ async function active(env,cid){let r=await env.DB.prepare('SELECT expires_at,is_
 async function purchased(env,cid){let [p,s]=await Promise.all([env.DB.prepare("SELECT id FROM payments WHERE chat_id=? AND status='approved' LIMIT 1").bind(String(cid)).first(),env.DB.prepare('SELECT expires_at FROM subscriptions WHERE chat_id=?').bind(String(cid)).first()]);return !!(p||s?.expires_at)}
 function authenticated(u){if(!u)return false;if(u.user_type==='free')return true;if(u.user_type!=='student'||!GRADES.includes(u.grade||''))return false;return GRADES.includes(u.grade||'')}
 async function start(env,cid,mid){let b=[[btn('🎓 دانش‌آموز هستم','reg:type:student')],[btn('🧰 کاربر آزاد هستم','reg:type:free')]];let t='سلام! به همیار خوش آمدید 🌟\n\nامکانات همیار: درسنامه و نمونه‌سؤال، ابزارهای PDF و تصویر، ترجمه، انگیزشی، درآمدزایی و اشتراک.\n\nبرای شروع نوع حساب خود را انتخاب کنید.';await send(env,cid,'برای بازگشت در هر مرحله، دکمه ثابت «🏠 منوی اصلی» را بزنید.');if(mid)await edit(env,cid,mid,t,b);else await inline(env,cid,t,b)}
-async function menu(env,cid,mid){let u=await env.DB.prepare("SELECT u.*,CASE WHEN s.is_active=1 AND julianday(s.expires_at)>julianday('now') THEN 1 ELSE 0 END AS menu_active,CASE WHEN EXISTS(SELECT 1 FROM payments p WHERE p.chat_id=u.chat_id AND p.status='approved') OR COALESCE(s.expires_at,'')<>'' THEN 1 ELSE 0 END AS menu_bought FROM users u LEFT JOIN subscriptions s ON s.chat_id=u.chat_id WHERE u.chat_id=?").bind(String(cid)).first();if(!authenticated(u))return start(env,cid,mid);let sub=!!u.menu_active,bought=!!u.menu_bought,rows=[];if(u.user_type==='student')rows.push([btn('📚 درسنامه','m:lessons')],[btn('📝 نمونه سوالات','m:samples')]);rows.push([btn('🛠 ابزارها','m:tools')],[btn('🌱 انگیزشی','m:motivation')]);rows.push([btn('💰 درآمدزایی','m:invite')]);if(!sub)rows.push([btn('💳 خرید اشتراک','m:payment')]);rows.push([btn('👤 پروفایل','m:profile')]);let t='🏠 منوی اصلی همیار\n\n'+(u.user_type==='student'?'حساب دانش‌آموزی':'حساب کاربر آزاد');if(u.user_type==='student'&&!sub)t+='\n\n🔒 برای دریافت محتوای آموزشی و استفاده از ابزارها، اشتراک تهیه کنید.';if(mid){let r=await edit(env,cid,mid,t,rows);if(!r.ok)await inline(env,cid,t,rows)}else await inline(env,cid,t,rows)}
+async function menu(env,cid,mid){let u=await env.DB.prepare("SELECT u.*,CASE WHEN s.is_active=1 AND julianday(s.expires_at)>julianday('now') THEN 1 ELSE 0 END AS menu_active,CASE WHEN EXISTS(SELECT 1 FROM payments p WHERE p.chat_id=u.chat_id AND p.status='approved') OR COALESCE(s.expires_at,'')<>'' THEN 1 ELSE 0 END AS menu_bought FROM users u LEFT JOIN subscriptions s ON s.chat_id=u.chat_id WHERE u.chat_id=?").bind(String(cid)).first();if(!authenticated(u))return start(env,cid,mid);let sub=!!u.menu_active,bought=!!u.menu_bought,rows=[];if(u.user_type==='student')rows.push([btn('📚 درسنامه','m:lessons')],[btn('📝 نمونه سوالات','m:samples')],[btn('🧪 ساخت آزمون شخصی','m:exam')]);rows.push([btn('🛠 ابزارها','m:tools')],[btn('🌱 انگیزشی','m:motivation')]);rows.push([btn('💰 درآمدزایی','m:invite')]);if(!sub)rows.push([btn('💳 خرید اشتراک','m:payment')]);rows.push([btn('👤 پروفایل','m:profile')]);let t='🏠 منوی اصلی همیار\n\n'+(u.user_type==='student'?'حساب دانش‌آموزی':'حساب کاربر آزاد');if(u.user_type==='student'&&!sub)t+='\n\n🔒 برای دریافت محتوای آموزشی و استفاده از ابزارها، اشتراک تهیه کنید.';if(mid){let r=await edit(env,cid,mid,t,rows);if(!r.ok)await inline(env,cid,t,rows)}else await inline(env,cid,t,rows)}
 async function requireSub(env,cid,mid){let b=[[btn('💳 خرید اشتراک','m:payment')],[btn('🏠 منوی اصلی','m:home')]];if(mid)await edit(env,cid,mid,'🔒 این قابلیت به اشتراک فعال نیاز دارد.',b);else await inline(env,cid,'🔒 این قابلیت به اشتراک فعال نیاز دارد.',b)}
 async function paymentMenu(env,cid,mid){
   const price=Number(env.SUBSCRIPTION_PRICE||99000),days=Number(env.SUBSCRIPTION_DAYS||30);
@@ -215,8 +215,87 @@ async function revenuePanel(env,cid,mid){
   const buttons=[[btn('💸 درخواست تسویه','m:withdraw')],[btn('🔄 به‌روزرسانی اعتبار','m:invite')],[btn('🏠 منوی اصلی','m:home')]];
   return mid?edit(env,cid,mid,text,buttons):inline(env,cid,text,buttons);
 }
+async function examDistinct(env,field,filters={}){
+  const allowed=['grade','subject','chapter','section'];if(!allowed.includes(field))throw Error('فیلتر نامعتبر است.');
+  const clauses=[],values=[];for(const f of allowed){if(f===field)break;const v=String(filters[f]||'').trim();if(v){clauses.push(`${f}=?`);values.push(v)}}
+  const sql=`SELECT DISTINCT ${field} AS value FROM quiz_questions ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY ${field}`;
+  const r=await env.DB.prepare(sql).bind(...values).all();return (r.results||[]).map(x=>String(x.value||'')).filter(Boolean);
+}
+async function examShow(env,cid,mid,title,stage,options,payload){
+  if(!options.length){await clearState(env,cid);return send(env,cid,'برای این محدوده هنوز سؤالی در بانک همیار ثبت نشده است. لطفاً محدوده دیگری انتخاب کنید.');}
+  await state(env,cid,'exam_flow',{...payload,stage,options});
+  const buttons=options.map((o,i)=>[btn(o.label,`ex:${stage}:${i}`)]);buttons.push([btn('❌ لغو آزمون','m:home')]);
+  return mid?edit(env,cid,mid,title,buttons):inline(env,cid,title,buttons);
+}
+async function examStart(env,cid,mid){
+  const grades=await examDistinct(env,'grade');
+  return examShow(env,cid,mid,'🧪 ساخت آزمون همیار\n\nپایه تحصیلی را انتخاب کنید:','grade',grades.map(value=>({value,label:value})),{});
+}
+async function examGenerateForStudent(env,cid,p,count,duration){
+  const fields=['grade','subject','chapter','section','difficulty'],clauses=[],values=[];
+  for(const f of fields){const v=String(p[f]||'').trim();if(v){clauses.push(`${f}=?`);values.push(v)}}
+  if(!clauses.length)throw Error('محدوده آزمون انتخاب نشده است.');
+  const result=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE ${clauses.join(' AND ')}`).bind(...values).all();
+  const pool=result.results||[];
+  if(pool.length<count){
+    const choices=[1,2,3,4,5,10,15,20,30].filter((n,i,a)=>n<=pool.length&&a.indexOf(n)===i);
+    if(!choices.length)return send(env,cid,`برای محدوده انتخاب‌شده فقط ${pool.length} سؤال موجود است. لطفاً محدوده دیگری انتخاب کنید.`,true);
+    const opts=choices.map(n=>({value:n,label:`${n} سؤال`}));
+    await examShow(env,cid,null,`برای این محدوده ${pool.length} سؤال موجود است. تعداد کمتری انتخاب کنید:`,'count',opts,{...p,available:pool.length,duration_minutes:duration});
+    return;
+  }
+  for(let i=pool.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[pool[i],pool[j]]=[pool[j],pool[i]];}
+  const chosen=pool.slice(0,count),meta={...p,duration_minutes:duration,brand:'همیار بات | دستیار هوشمند دانش‌آموز ایرانی'};
+  const html=buildOfflineExamHtml(chosen,meta),bytes=new TextEncoder().encode(html);
+  const caption=`🧪 آزمون شما آماده شد\n📚 ${p.grade} | ${p.subject}\n📝 ${count} سؤال | ⏱ ${duration} دقیقه\n\nساخته‌شده توسط همیار بات`;
+  await sendBinaryDocument(env,cid,bytes,`hamyar-exam-${Date.now()}.html`,caption);
+  await log(env,cid,'student_exam_sent',`grade=${p.grade}; subject=${p.subject}; count=${count}; difficulty=${p.difficulty||'all'}`);
+  await clearState(env,cid);
+}
+async function handleExamCallback(env,cid,mid,data){
+  const st=await getState(env,cid);if(st.action!=='exam_flow')return send(env,cid,'مرحله ساخت آزمون منقضی شده است. از منوی همیار دوباره شروع کنید.');
+  const p=st.payload||{},parts=data.split(':'),stage=parts[1],idx=Number(parts[2]);
+  if(!Number.isInteger(idx)||idx<0||!Array.isArray(p.options)||idx>=p.options.length)return send(env,cid,'انتخاب نامعتبر است؛ لطفاً دوباره از منوی آزمون شروع کنید.');
+  const selected=p.options[idx];
+  if(stage==='grade'){
+    p.grade=selected.value;const subjects=await examDistinct(env,'subject',p);
+    return examShow(env,cid,mid,`پایه ${p.grade} انتخاب شد.\n\nدرس موردنظر را انتخاب کنید:`,'subject',subjects.map(value=>({value,label:value})),p);
+  }
+  if(stage==='subject'){
+    p.subject=selected.value;const chapters=await examDistinct(env,'chapter',p);
+    return examShow(env,cid,mid,`درس ${p.subject}\n\nفصل موردنظر را انتخاب کنید:`,'chapter',[{value:'',label:'همه فصل‌ها'},...chapters.map(value=>({value,label:value}))],p);
+  }
+  if(stage==='chapter'){
+    p.chapter=selected.value;const sections=await examDistinct(env,'section',p);
+    return examShow(env,cid,mid,'بخش موردنظر را انتخاب کنید:','section',[{value:'',label:'همه بخش‌ها'},...sections.map(value=>({value,label:value}))],p);
+  }
+  if(stage==='section'){
+    p.section=selected.value;
+    const levels=[{value:'',label:'همه سطح‌ها'},{value:'آسان',label:'آسان'},{value:'متوسط',label:'متوسط'},{value:'سخت',label:'سخت'}];
+    return examShow(env,cid,mid,'سطح دشواری آزمون را انتخاب کنید:','difficulty',levels,p);
+  }
+  if(stage==='difficulty'){
+    p.difficulty=selected.value;
+    const filters=['grade','subject','chapter','section','difficulty'],where=[],args=[];for(const f of filters){if(p[f]){where.push(`${f}=?`);args.push(p[f])}}
+    const countRow=await env.DB.prepare(`SELECT COUNT(*) AS n FROM quiz_questions WHERE ${where.join(' AND ')}`).bind(...args).first();
+    const available=Number(countRow?.n||0);if(!available){await clearState(env,cid);return send(env,cid,'در این محدوده سؤالی با این سطح دشواری ثبت نشده است. دوباره آزمون را با سطح دیگری بسازید.');}
+    const counts=[5,10,15,20,30].filter(n=>n<=available);if(!counts.includes(available)&&available<5)counts.push(available);
+    p.available=available;
+    return examShow(env,cid,mid,`تعداد سؤال را انتخاب کنید.\n\nسؤال موجود در این محدوده: ${available}`,'count',counts.sort((a,b)=>a-b).map(n=>({value:n,label:`${n} سؤال`})),p);
+  }
+  if(stage==='count'){
+    p.count=Number(selected.value);const durations=[15,20,30,45,60];
+    return examShow(env,cid,mid,`تعداد ${p.count} سؤال انتخاب شد.\n\nمدت آزمون را انتخاب کنید:`,'duration',durations.map(n=>({value:n,label:`${n} دقیقه`})),p);
+  }
+  if(stage==='duration'){
+    const duration=Number(selected.value),count=Number(p.count);await send(env,cid,'⏳ در حال آماده‌سازی آزمون شما...');
+    try{return await examGenerateForStudent(env,cid,p,count,duration)}catch(e){await log(env,cid,'student_exam_error',String(e),'error');await clearState(env,cid);return send(env,cid,'ساخت یا ارسال فایل آزمون با خطا روبه‌رو شد: '+String(e.message||e).slice(0,220));}
+  }
+  return send(env,cid,'مرحله ناشناخته است.');
+}
+
 async function handleCallback(env,cb){let m=cb.message||{},cid=m.chat?.id,mid=m.message_id,data=cb.data||'';if(!cid)return;bg(env,api(env,'answerCallbackQuery',{callback_query_id:cb.id}));log(env,cid,'callback',data);let u=await user(env,cid),admin=await isAdmin(env,cid),reviewAction=data==='a:payments'||data.startsWith('a:payok:')||data.startsWith('a:payno:'),payReviewer=admin||(reviewAction&&await canReviewPayments(env,cid));if(u?.is_blocked&&!admin)return send(env,cid,'⛔ دسترسی حساب شما محدود شده است.');if(data.startsWith('reg:type:')){let kind=data.split(':')[2];if(!['student','free'].includes(kind))return;await env.DB.prepare('UPDATE users SET user_type=?,grade=?,field=?,is_approved=1 WHERE chat_id=?').bind(kind,kind==='free'?'':'', '',String(cid)).run();if(kind==='student'){await edit(env,cid,mid,'پایه تحصیلی را انتخاب کنید:',GRADES.map(g=>[btn(g,'reg:grade:'+g)]))}else await menu(env,cid,mid);return}if(data.startsWith('reg:grade:')){let g=data.slice(10);if(!GRADES.includes(g))return;await env.DB.prepare('UPDATE users SET grade=? WHERE chat_id=?').bind(g,String(cid)).run();await menu(env,cid,mid);return}if(!admin&&!payReviewer&&!authenticated(u))return start(env,cid,mid);
-if(data==='m:home'){await clearState(env,cid);return menu(env,cid,mid)}if(data==='m:payment')return paymentMenu(env,cid,mid);if(data==='p:bale'){
+if(data==='m:exam'){if(u?.user_type!=='student')return send(env,cid,'این بخش مخصوص حساب دانش‌آموزی است.');if(!(await active(env,cid)))return requireSub(env,cid,mid);return examStart(env,cid,mid)}if(data.startsWith('ex:'))return handleExamCallback(env,cid,mid,data);if(data==='m:home'){await clearState(env,cid);return menu(env,cid,mid)}if(data==='m:payment')return paymentMenu(env,cid,mid);if(data==='p:bale'){
   if(!env.BALE_BOT_USERNAME||!env.BALE_PROVIDER_TOKEN)return send(env,cid,'درگاه بله هنوز توسط مدیر پیکربندی نشده است.');
   const paymentRef=crypto.randomUUID().replace(/-/g,'');
   const amountToman=Number(env.SUBSCRIPTION_PRICE||99000),amountRial=amountToman*10;
@@ -468,6 +547,17 @@ async function importQuestionFile(req,env){
   await log(env,null,'question_bank_import',`file=${String(file.name||'')}; rows=${out.length}`);
   return json({ok:true,inserted:out.length});
 }
+function buildOfflineExamHtml(questions,meta){
+ const data=JSON.stringify({questions,meta}).replace(/</g,'\\u003c');
+ return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>آزمون همیار</title><style>
+:root{font-family:Tahoma,Arial,sans-serif;color:#18212f;background:#f3f6fb}*{box-sizing:border-box}body{margin:0;padding:16px}.wrap{max-width:900px;margin:auto}.top,.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:16px;margin-bottom:14px}.top{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}.muted{color:#64748b;font-size:13px}.timer{font-weight:bold;color:#b42318;font-size:20px}.progress{height:8px;background:#e8eef5;border-radius:8px;overflow:hidden;margin-top:10px}.bar{height:100%;background:#1769aa;width:0}.qtitle{font-weight:bold;line-height:2;white-space:pre-wrap}.opts{display:grid;gap:9px;margin-top:15px}.opt{display:flex;gap:10px;align-items:flex-start;padding:12px;border:1px solid #dbe3ed;border-radius:10px;cursor:pointer;line-height:1.9}.opt.selected{border-color:#1769aa;background:#eef6ff}.opt input{margin-top:7px}.actions,.nav{display:flex;gap:8px;flex-wrap:wrap;margin-top:15px}button{border:0;border-radius:9px;padding:10px 14px;background:#1769aa;color:white;cursor:pointer}button.secondary{background:#e5eef8;color:#234}button:disabled{opacity:.45;cursor:not-allowed}.nav button{min-width:38px;padding:8px}.nav .done{background:#13845b}.nav .current{outline:3px solid #93c5fd}.result{font-size:18px;font-weight:bold}.explain{background:#f8fafc;border-right:3px solid #13845b;padding:10px;margin-top:9px;white-space:pre-wrap;line-height:1.9}.hidden{display:none}.qtext{overflow-wrap:anywhere;white-space:pre-wrap;line-height:2}@media print{button,.nav{display:none}body{background:white}}
+</style></head><body><main class="wrap"><header class="top"><div><div><div class="muted" style="font-weight:bold;color:#1769aa;letter-spacing:.2px">همیار بات | دستیار هوشمند دانش‌آموز ایرانی</div><h2 style="margin:5px 0 6px">آزمون اختصاصی شما</h2><div class="muted" id="meta"></div></div></div><div><div class="muted">زمان باقی‌مانده</div><div class="timer" id="timer">--:--</div></div></header>
+<section class="top"><div style="flex:1"><div id="progressText" class="muted"></div><div class="progress"><div class="bar" id="bar"></div></div></div><div class="muted" id="answered"></div></section><section class="card" id="exam"><div class="muted" id="number"></div><p class="qtitle qtext" id="question"></p><div class="opts" id="options"></div><div class="actions"><button class="secondary" id="prev">قبلی</button><button id="next">بعدی</button><button class="secondary" id="submit">پایان آزمون و مشاهده نتیجه</button></div></section><section class="card"><strong>رفتن به سؤال</strong><div class="nav" id="nav"></div></section><section class="card hidden" id="result"><div class="result" id="score"></div><p class="muted">پاسخ‌ها و توضیحات پس از پایان آزمون نمایش داده شده‌اند.</p><div id="review"></div><div class="actions"><button onclick="window.print()">چاپ نتیجه</button></div></section><footer class="muted" style="text-align:center;padding:18px 8px">این آزمون توسط <strong>همیار بات</strong> ساخته شده است · دستیار هوشمند دانش‌آموز ایرانی</footer></main>
+<script>const DATA=${data};let index=0,answers={},finished=false;const $=id=>document.getElementById(id);$('meta').textContent=[DATA.meta.grade,DATA.meta.subject,DATA.meta.chapter,DATA.meta.section,DATA.meta.difficulty].filter(Boolean).join(' | ')+' — '+DATA.questions.length+' سؤال';
+function render(){const q=DATA.questions[index];$('number').textContent='سؤال '+(index+1)+' از '+DATA.questions.length;$('question').textContent=q.question;$('options').innerHTML='';for(let n=1;n<=4;n++){const label=document.createElement('label');label.className='opt'+(answers[q.id]===n?' selected':'');const radio=document.createElement('input');radio.type='radio';radio.name='answer';radio.checked=answers[q.id]===n;radio.disabled=finished;radio.onchange=()=>{answers[q.id]=n;render()};const span=document.createElement('span');span.textContent=q['option'+n];label.append(radio,span);$('options').append(label)}$('prev').disabled=index===0||finished;$('next').disabled=index===DATA.questions.length-1||finished;$('submit').classList.toggle('hidden',finished);$('bar').style.width=((index+1)/DATA.questions.length*100)+'%';$('answered').textContent='پاسخ‌داده‌شده: '+Object.keys(answers).length+' / '+DATA.questions.length;$('nav').innerHTML='';DATA.questions.forEach((x,i)=>{const b=document.createElement('button');b.textContent=i+1;b.className=(answers[x.id]?'done ':'')+(i===index?'current':'');b.disabled=finished;b.onclick=()=>{index=i;render()};$('nav').append(b)})}
+$('prev').onclick=()=>{if(index>0){index--;render()}};$('next').onclick=()=>{if(index<DATA.questions.length-1){index++;render()}};function finish(auto=false){if(finished)return;if(!auto&&!confirm('آزمون پایان یابد و نتیجه نمایش داده شود؟'))return;finished=true;clearInterval(clock);let correct=0;DATA.questions.forEach(q=>{if(answers[q.id]===Number(q.correct_option))correct++});$('exam').classList.add('hidden');$('result').classList.remove('hidden');$('score').textContent='نتیجه: '+correct+' پاسخ صحیح از '+DATA.questions.length+' ('+Math.round(correct/DATA.questions.length*100)+'٪)';$('review').innerHTML='';DATA.questions.forEach((q,i)=>{const box=document.createElement('div');box.className='card';const title=document.createElement('strong');title.textContent='سؤال '+(i+1)+' — '+q.question;box.append(title);const ans=document.createElement('p');ans.textContent='پاسخ شما: '+(answers[q.id]?'گزینه '+answers[q.id]:'بدون پاسخ')+' | پاسخ صحیح: گزینه '+q.correct_option;box.append(ans);const exp=document.createElement('div');exp.className='explain';exp.textContent=q.explanation||'توضیحی برای این سؤال ثبت نشده است.';box.append(exp);$('review').append(box)});$('timer').textContent='پایان';$('nav').innerHTML=''}$('submit').onclick=()=>finish(false);let seconds=${Number(meta.duration_minutes)||30}*60;function tick(){if(finished)return;let m=Math.floor(seconds/60),s=seconds%60;$('timer').textContent=String(m).padStart(2,'0')+':'+String(s).padStart(2,'0');if(seconds<=0){finish(true);return}seconds--}const clock=setInterval(tick,1000);tick();render();</script></body></html>`;
+}
+
 async function adminApi(req,env,url){
   if(!env.ADMIN_DASHBOARD_KEY||req.headers.get('X-Admin-Key')!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
   const path=url.pathname.split('/').pop(),q='%'+(url.searchParams.get('q')||'').slice(0,80)+'%';
@@ -476,6 +566,23 @@ async function adminApi(req,env,url){
   if(path==='questions'&&req.method==='GET'){
     const r=await env.DB.prepare("SELECT id,grade,subject,chapter,section,difficulty,question,correct_option,created_at FROM quiz_questions WHERE grade LIKE ? OR subject LIKE ? OR chapter LIKE ? OR section LIKE ? OR question LIKE ? ORDER BY id DESC LIMIT 200").bind(q,q,q,q,q).all();
     const count=await env.DB.prepare('SELECT COUNT(*) AS n FROM quiz_questions').first();return json({items:r.results,total:count?.n||0});
+  }
+  if(path==='question-filters'&&req.method==='GET'){
+    const fields=['grade','subject','chapter','section','difficulty'],filters={};
+    for(let i=0;i<fields.length;i++){const f=fields[i],clauses=[],values=[];for(const prior of fields.slice(0,i)){const v=String(url.searchParams.get(prior)||'').trim();if(v){clauses.push(`${prior}=?`);values.push(v)}}const sql=`SELECT DISTINCT ${f} AS value FROM quiz_questions ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY ${f}`;const rows=await env.DB.prepare(sql).bind(...values).all();filters[f]=(rows.results||[]).map(x=>x.value).filter(Boolean)}
+    return json({filters});
+  }
+  if(path==='exam-generate'&&req.method==='POST'){
+    let body;try{body=await req.json()}catch{return json({error:'درخواست نامعتبر است.'},400)}
+    const fields=['grade','subject','chapter','section','difficulty'],selected={};for(const f of fields)selected[f]=String(body[f]||'').trim();
+    if(!selected.grade||!selected.subject)return json({error:'انتخاب پایه و درس الزامی است.'},400);
+    const count=Number(body.count||10),duration=Number(body.duration_minutes||30);if(!Number.isInteger(count)||count<1||count>100)return json({error:'تعداد سؤال باید بین ۱ تا ۱۰۰ باشد.'},400);if(!Number.isInteger(duration)||duration<1||duration>300)return json({error:'زمان آزمون باید بین ۱ تا ۳۰۰ دقیقه باشد.'},400);
+    const clauses=[],values=[];for(const f of fields){if(selected[f]){clauses.push(`${f}=?`);values.push(selected[f])}}
+    const rows=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE ${clauses.join(' AND ')}`).bind(...values).all();const pool=rows.results||[];
+    if(pool.length<count)return json({error:`برای این محدوده فقط ${pool.length} سؤال موجود است؛ تعداد درخواستی ${count} سؤال است.`,available:pool.length},422);
+    for(let i=pool.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[pool[i],pool[j]]=[pool[j],pool[i]]}const chosen=pool.slice(0,count),meta={...selected,duration_minutes:duration};const document=buildOfflineExamHtml(chosen,meta);
+    await log(env,null,'offline_exam_generated',`grade=${selected.grade}; subject=${selected.subject}; count=${count}`);
+    return new Response(document,{headers:{'content-type':'text/html; charset=utf-8','content-disposition':`attachment; filename="hamyar-exam.html"`,'cache-control':'no-store','x-exam-question-count':String(count)}});
   }
   if(path==='questions'&&req.method==='DELETE'){
     const id=Number(url.searchParams.get('id'));if(!Number.isSafeInteger(id)||id<=0)return json({error:'شناسه سؤال نامعتبر است.'},400);
