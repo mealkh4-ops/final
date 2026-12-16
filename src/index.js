@@ -1,0 +1,857 @@
+import { PDFDocument } from 'pdf-lib';
+import JSZip from 'jszip';
+import * as XLSX from 'xlsx';
+const TEHRAN='Asia/Tehran';
+const GRADES=['هفتم','هشتم','نهم'];
+const sortChapters=items=>items.sort((a,b)=>{const norm=v=>String(v).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d));return norm(a).localeCompare(norm(b),'fa',{numeric:true,sensitivity:'base'});});
+const now=()=>new Date().toISOString();
+const faDate=d=>new Intl.DateTimeFormat('en-CA',{timeZone:TEHRAN,year:'numeric',month:'2-digit',day:'2-digit'}).format(d);
+const faDateTime=d=>new Intl.DateTimeFormat('fa-IR-u-ca-persian',{timeZone:TEHRAN,weekday:'long',year:'numeric',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(d));
+async function ensureReferralCode(env,cid){let u=await user(env,cid);if(u?.referral_code)return u.referral_code;for(let i=0;i<4;i++){const code=crypto.randomUUID().replace(/-/g,'').slice(0,9).toUpperCase();try{const r=await env.DB.prepare('UPDATE users SET referral_code=? WHERE chat_id=? AND (referral_code IS NULL OR referral_code=\'\')').bind(code,String(cid)).run();if(r.meta?.changes>0)return code;const again=await user(env,cid);if(again?.referral_code)return again.referral_code;}catch(e){if(i===3)throw e;}}throw Error('ساخت کد دعوت ناموفق بود');}
+const json=(o,s=200)=>new Response(JSON.stringify(o),{status:s,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store'}});
+const esc=(s)=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// اجرای کار در پس‌زمینه (بدون مسدود کردن پاسخ به کاربر)
+function bg(env,p){p=Promise.resolve(p).catch(()=>{});if(env.__ctx)env.__ctx.waitUntil(p);return p}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// لاگ در پس‌زمینه و با یک batch (قبلاً ۲ کوئری پشت‌سرهم و منتظر‌مانده بود)
+function log(env,cid,event,detail='',severity='info'){const t=now();const st=[env.DB.prepare('INSERT INTO activity_log(chat_id,event,detail,created_at,severity) VALUES(?,?,?,?,?)').bind(cid?String(cid):null,event,String(detail).slice(0,1500),t,severity)];if(cid)st.push(env.DB.prepare('UPDATE users SET last_seen=?,last_action=? WHERE chat_id=?').bind(t,event,String(cid)));bg(env,env.DB.batch(st))}
+async function api(env,method,params={}){if(!env.BOT_TOKEN)throw Error('BOT_TOKEN تنظیم نشده است');env.__calls=(env.__calls||0)+1;let r,j;try{r=await fetch(`https://api.splus.ir/bot${env.BOT_TOKEN}/${method}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(params),signal:AbortSignal.timeout(20000)});j=await r.json().catch(()=>({ok:false,description:'پاسخ نامعتبر API'}))}catch(e){j={ok:false,description:'خطای شبکه: '+String(e)};log(env,params.chat_id||null,'api_error',method+': '+j.description,'error');return j}if(!r.ok||!j.ok)log(env,params.chat_id||null,'api_error',method+': '+(j.description||r.status),'error');return j}
+const homeKb={keyboard:[[{text:'🏠 منوی اصلی'}]],resize_keyboard:true};
+async function send(env,cid,text,keyboard=true){return api(env,'sendMessage',{chat_id:cid,text:String(text),...(keyboard?{reply_markup:homeKb}:{})})}
+async function inline(env,cid,text,buttons){return api(env,'sendMessage',{chat_id:cid,text,reply_markup:{inline_keyboard:buttons}})}
+async function edit(env,cid,mid,text,buttons){return api(env,'editMessageText',{chat_id:cid,message_id:mid,text,reply_markup:{inline_keyboard:buttons}})}
+const btn=(text,callback_data)=>({text,callback_data});
+async function state(env,cid,action,payload={}){await env.DB.prepare('INSERT INTO user_state(chat_id,action,payload,updated_at) VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET action=excluded.action,payload=excluded.payload,updated_at=excluded.updated_at').bind(String(cid),action,JSON.stringify(payload),now()).run()}
+async function getState(env,cid){let r=await env.DB.prepare('SELECT action,payload FROM user_state WHERE chat_id=?').bind(String(cid)).first();try{return r?{action:r.action,payload:JSON.parse(r.payload||'{}')}:{action:null,payload:{}}}catch{return {action:r?.action,payload:{}}}}
+async function clearState(env,cid){await env.DB.prepare('DELETE FROM user_state WHERE chat_id=?').bind(String(cid)).run()}
+async function user(env,cid){return env.DB.prepare('SELECT * FROM users WHERE chat_id=?').bind(String(cid)).first()}
+async function active(env,cid){let r=await env.DB.prepare('SELECT expires_at,is_active FROM subscriptions WHERE chat_id=?').bind(String(cid)).first();return !!(r&&r.is_active&&r.expires_at&&Date.parse(r.expires_at)>Date.now())}
+async function purchased(env,cid){let [p,s]=await Promise.all([env.DB.prepare("SELECT id FROM payments WHERE chat_id=? AND status='approved' LIMIT 1").bind(String(cid)).first(),env.DB.prepare('SELECT expires_at FROM subscriptions WHERE chat_id=?').bind(String(cid)).first()]);return !!(p||s?.expires_at)}
+function authenticated(u){if(!u)return false;if(u.user_type==='free')return true;if(u.user_type!=='student'||!GRADES.includes(u.grade||''))return false;return GRADES.includes(u.grade||'')}
+async function start(env,cid,mid){let b=[[btn('🎓 دانش‌آموز هستم','reg:type:student')],[btn('🧰 کاربر آزاد هستم','reg:type:free')]];let t='سلام! به همیار خوش آمدید 🌟\n\nامکانات همیار: درسنامه و نمونه‌سؤال، ابزارهای PDF و تصویر، ترجمه، انگیزشی، درآمدزایی و اشتراک.\n\nبرای شروع نوع حساب خود را انتخاب کنید.';await send(env,cid,'برای بازگشت در هر مرحله، دکمه ثابت «🏠 منوی اصلی» را بزنید.');if(mid)await edit(env,cid,mid,t,b);else await inline(env,cid,t,b)}
+async function menu(env,cid,mid){let u=await env.DB.prepare("SELECT u.*,CASE WHEN s.is_active=1 AND julianday(s.expires_at)>julianday('now') THEN 1 ELSE 0 END AS menu_active,CASE WHEN EXISTS(SELECT 1 FROM payments p WHERE p.chat_id=u.chat_id AND p.status='approved') OR COALESCE(s.expires_at,'')<>'' THEN 1 ELSE 0 END AS menu_bought FROM users u LEFT JOIN subscriptions s ON s.chat_id=u.chat_id WHERE u.chat_id=?").bind(String(cid)).first();if(!authenticated(u))return start(env,cid,mid);let sub=!!u.menu_active,bought=!!u.menu_bought,rows=[];if(u.user_type==='student')rows.push([btn('📚 درسنامه','m:lessons')],[btn('📝 نمونه سوالات','m:samples')],[btn('🧪 ساخت آزمون شخصی','m:exam')]);rows.push([btn('🛠 ابزارها','m:tools')],[btn('🌱 انگیزشی','m:motivation')]);rows.push([btn('💰 درآمدزایی','m:invite')]);if(!sub)rows.push([btn('💳 خرید اشتراک','m:payment')]);rows.push([btn('👤 پروفایل','m:profile')]);let t='🏠 منوی اصلی همیار\n\n'+(u.user_type==='student'?'حساب دانش‌آموزی':'حساب کاربر آزاد');if(u.user_type==='student'&&!sub)t+='\n\n🔒 برای دریافت محتوای آموزشی و استفاده از ابزارها، اشتراک تهیه کنید.';if(mid){let r=await edit(env,cid,mid,t,rows);if(!r.ok)await inline(env,cid,t,rows)}else await inline(env,cid,t,rows)}
+async function requireSub(env,cid,mid){let b=[[btn('💳 خرید اشتراک','m:payment')],[btn('🏠 منوی اصلی','m:home')]];if(mid)await edit(env,cid,mid,'🔒 این قابلیت به اشتراک فعال نیاز دارد.',b);else await inline(env,cid,'🔒 این قابلیت به اشتراک فعال نیاز دارد.',b)}
+async function paymentMenu(env,cid,mid){
+  const price=Number(env.SUBSCRIPTION_PRICE||99000),days=Number(env.SUBSCRIPTION_DAYS||30);
+  const t=`💳 خرید اشتراک همیار\n\nمبلغ: ${price.toLocaleString('fa-IR')} تومان\nمدت: ${days} روز\n\nپرداخت از طریق کیف پول بله انجام می‌شود.`;
+  const b=[[btn('پرداخت با کیف پول بله','p:bale')],[btn('🏠 منوی اصلی','m:home')]];
+  if(mid)await edit(env,cid,mid,t,b);else await inline(env,cid,t,b);
+}
+async function motivation(env,cid){let r=await env.DB.prepare('SELECT text FROM motivations ORDER BY display_order,id').all();if(!r.results.length)return send(env,cid,'🌱 هر روز فرصتی تازه برای پیشرفت است.');let cur=await env.DB.prepare('SELECT position FROM motivation_cursor WHERE id=1').first(),i=(cur?.position||0)%r.results.length;await env.DB.prepare('UPDATE motivation_cursor SET position=? WHERE id=1').bind(i+1).run();return send(env,cid,'🌱 '+r.results[i].text)}
+async function showTools(env,cid,mid){let b=[[btn('🧩 ادغام PDF','t:merge')],[btn('✂️ تقطیع PDF','t:split')],[btn('🖼 عکس به PDF','t:img2pdf')],[btn('📄 PDF به عکس','t:pdf2img')],[btn('🌐 ترجمه متن','t:translate')],[btn('🏠 منوی اصلی','m:home')]];if(mid)await edit(env,cid,mid,'🛠 ابزارهای همیار را انتخاب کنید:',b);else await inline(env,cid,'🛠 ابزارهای همیار را انتخاب کنید:',b)}
+async function sendContent(env,cid,rows){
+  if(!rows.length)return send(env,cid,'برای این دسته هنوز فایلی ثبت نشده است.');
+  let failed=0;
+  for(const n of rows){
+    const r=await api(env,'sendDocument',{chat_id:cid,document:n.file_id,caption:`📚 ${n.title}\n${n.subject||''}${n.chapter?' / '+n.chapter:''}`});
+    if(!r?.ok)failed++;
+  }
+  if(failed)await send(env,cid,`⚠️ ارسال ${failed} فایل از ${rows.length} فایل ناموفق بود. لطفاً کمی بعد دوباره تلاش کنید.`);
+}
+async function contentMenu(env,cid,mid,kind){let u=await user(env,cid);if(!u||u.user_type!=='student'||!(await active(env,cid)))return requireSub(env,cid,mid);let rows=await env.DB.prepare('SELECT subject,MIN(subject_order) AS ord FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') GROUP BY subject ORDER BY ord,subject').bind(kind,u.grade,u.field||'').all();if(!rows.results.length)return send(env,cid,'هنوز محتوایی برای پایه شما ثبت نشده است.');let b=rows.results.map((x,i)=>[btn(x.subject,`c:s:${kind}:${i}`)]);await state(env,cid,'nav_subject',{kind,subjects:rows.results.map(x=>x.subject)});b.push([btn('🏠 منوی اصلی','m:home')]);await edit(env,cid,mid,kind==='note'?'📚 درسنامه | درس موردنظر را انتخاب کنید:':'📝 نمونه‌سؤال | درس موردنظر را انتخاب کنید:',b)}
+async function adminMenu(env,cid,mid){let b=[[btn('➕ افزودن درسنامه','a:add:note')],[btn('➕ افزودن نمونه‌سؤال','a:add:sample')],[btn('🗂 مدیریت و حذف محتوا','a:manage')],[btn('💳 بررسی پرداخت‌ها','a:payments')],[btn('📊 آمار و گزارش','a:stats')],[btn('👤 مدیریت کاربران','a:users')],[btn('⚙️ تنظیم مدیر بررسی فیش','a:setpay')],[btn('🏠 منوی اصلی','m:home')]];if(mid)await edit(env,cid,mid,'پنل مدیریت همیار:',b);else await inline(env,cid,'پنل مدیریت همیار:',b)}
+async function isAdmin(env,cid){
+  return !!env.ADMIN_ID && String(cid)===String(env.ADMIN_ID);
+}
+async function paymentReviewerId(env){
+  const row=await env.DB.prepare("SELECT value FROM bot_settings WHERE key='admin_pay_id'").first();
+  return String(row?.value || env.ADMIN_PAY_ID || env.ADMIN_ID || '');
+}
+async function canReviewPayments(env,cid){
+  const id=await paymentReviewerId(env);
+  return !!id && String(cid)===id;
+}
+async function adminSubjectChoices(env,cid,mid,payload){
+  const rows=await env.DB.prepare("SELECT DISTINCT subject FROM notes WHERE kind=? AND grade=? AND field=? AND TRIM(subject)<>'' ORDER BY subject").bind(payload.kind,payload.grade,payload.field||'').all();
+  await state(env,cid,'admin_subject_choice',{...payload,subjects:rows.results.map(x=>x.subject)});
+  const buttons=[[btn('➕ ایجاد دسته جدید','a:subject:new')],...rows.results.map((x,i)=>[btn('📁 '+x.subject,'a:subject:existing:'+i)]),[btn('↩️ بازگشت به پنل','a:home')]];
+  const text='دسته درس را انتخاب کنید؛ برای مثال اگر علوم قبلاً ساخته شده، همان را انتخاب کنید تا فایل جدید به آن اضافه شود:';
+  return mid?edit(env,cid,mid,text,buttons):inline(env,cid,text,buttons);
+}
+async function adminChapterChoices(env,cid,mid,payload){
+  const rows=await env.DB.prepare("SELECT DISTINCT chapter FROM notes WHERE kind=? AND grade=? AND field=? AND subject=? AND TRIM(chapter)<>'' ORDER BY chapter").bind(payload.kind,payload.grade,payload.field||'',payload.subject).all();
+  if(!rows.results.length){await state(env,cid,'admin_chapter',payload);return send(env,cid,'نام فصل یا بخش را ارسال کنید:');}
+  const chapters=sortChapters(rows.results.map(x=>x.chapter));
+  await state(env,cid,'admin_chapter_choice',{...payload,chapters});
+  const buttons=[[btn('➕ فصل / بخش جدید','a:chapter:new')],...chapters.map((chapter,i)=>[btn('📖 '+chapter,'a:chapter:existing:'+i)]),[btn('↩️ پنل مدیریت','a:home')]];
+  const text='فصل موجود را انتخاب کنید یا یک فصل / بخش جدید بسازید:';
+  return mid?edit(env,cid,mid,text,buttons):inline(env,cid,text,buttons);
+}
+async function beginAdminFiles(env,cid,payload){
+  await state(env,cid,'admin_file',payload);
+  return inline(env,cid,`📁 دسته: ${payload.subject} | 📖 ${payload.chapter}\nفایل PDF را ارسال کنید. پس از افزودن فایل‌ها، پایان را بزنید.`,[[btn('✅ پایان افزودن فایل‌ها','a:adddone')],[btn('↩️ افزودن به دسته دیگر','a:add:'+payload.kind)]]);
+}
+async function activate(env,cid,days){let old=await env.DB.prepare('SELECT expires_at FROM subscriptions WHERE chat_id=? AND is_active=1').bind(String(cid)).first();let start=Date.now();if(old?.expires_at&&Date.parse(old.expires_at)>start)start=Date.parse(old.expires_at);let exp=new Date(start+days*86400000).toISOString();await env.DB.prepare('INSERT INTO subscriptions(chat_id,expires_at,is_active,reminded_3d,updated_at) VALUES(?,?,1,0,?) ON CONFLICT(chat_id) DO UPDATE SET expires_at=excluded.expires_at,is_active=1,reminded_3d=0,updated_at=excluded.updated_at').bind(String(cid),exp,now()).run();return exp}
+
+async function baleApi(env,method,params={}){
+  if(!env.BALE_BOT_TOKEN)throw Error('BALE_BOT_TOKEN تنظیم نشده است');
+  const r=await fetch(`https://tapi.bale.ai/bot${env.BALE_BOT_TOKEN}/${method}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(params),signal:AbortSignal.timeout(method==='answerPreCheckoutQuery'?8000:15000)});
+  const j=await r.json().catch(()=>({ok:false,description:'پاسخ نامعتبر از بله'}));
+  if(!r.ok||!j.ok)log(env,params.chat_id||null,'bale_api_error',method+': '+(j.description||r.status),'error');
+  return j;
+}
+async function deleteUserData(env,cid){
+  const id=String(cid);
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM withdrawals WHERE chat_id=?').bind(id),
+    env.DB.prepare('DELETE FROM payments WHERE chat_id=?').bind(id),
+    env.DB.prepare('DELETE FROM subscriptions WHERE chat_id=?').bind(id),
+    env.DB.prepare('DELETE FROM user_state WHERE chat_id=?').bind(id),
+    env.DB.prepare('DELETE FROM daily_sends WHERE chat_id=?').bind(id),
+    env.DB.prepare('DELETE FROM incoming_updates WHERE chat_id=?').bind(id),
+    env.DB.prepare('DELETE FROM chat_locks WHERE chat_id=?').bind(id),
+    env.DB.prepare('UPDATE notes SET uploaded_by=NULL WHERE uploaded_by=?').bind(id),
+    env.DB.prepare('UPDATE users SET referrer_id=NULL WHERE referrer_id=?').bind(id),
+    env.DB.prepare('DELETE FROM activity_log WHERE chat_id=?').bind(id),
+    env.DB.prepare('DELETE FROM referrals WHERE inviter_id=? OR invitee_id=?').bind(id,id),
+    env.DB.prepare('DELETE FROM users WHERE chat_id=?').bind(id)
+  ]);
+}
+async function approveBalePayment(env,paymentRef,chatId,pay){
+  const p=await env.DB.prepare("SELECT * FROM payments WHERE payment_ref=? AND gateway='bale'").bind(paymentRef).first();
+  if(!p)return {ok:false,reason:'payment_not_found'};
+  const expected=Number(p.amount)*10;
+  if(String(pay.currency||'')!=='IRR'||Number(pay.total_amount)!==expected)return {ok:false,reason:'amount_or_currency_mismatch'};
+  const tx=String(pay.provider_payment_charge_id||pay.telegram_payment_charge_id||pay.transaction_id||pay.trace_no||pay.traceNo||'').trim();
+  if(p.status==='approved')return {ok:true,duplicate:true,payment:p,trackingCode:p.tracking_code||tx||('HY-'+String(paymentRef).slice(0,12).toUpperCase())};
+  if(p.status!=='pending')return {ok:false,reason:'payment_not_pending'};
+  const days=Math.max(1,Math.min(3650,Math.floor(Number(env.SUBSCRIPTION_DAYS||30))));
+  const old=await env.DB.prepare('SELECT expires_at FROM subscriptions WHERE chat_id=? AND is_active=1').bind(String(p.chat_id)).first();
+  const base=old?.expires_at&&Date.parse(old.expires_at)>Date.now()?Date.parse(old.expires_at):Date.now();
+  const expiry=new Date(base+days*86400000).toISOString();
+  const trackingCode=tx||('HY-'+String(paymentRef).slice(0,12).toUpperCase());
+  const bonus=Number(env.REFERRAL_BONUS||50000),reviewToken=crypto.randomUUID();
+  const result=await env.DB.batch([
+    env.DB.prepare("UPDATE payments SET status='approved',reviewed_at=?,transaction_id=?,tracking_code=?,bale_chat_id=?,review_token=? WHERE id=? AND status='pending'").bind(now(),tx||null,trackingCode,String(chatId),reviewToken,p.id),
+    env.DB.prepare("INSERT INTO subscriptions(chat_id,expires_at,is_active,reminded_3d,updated_at) SELECT ?,?,1,0,? WHERE EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?) ON CONFLICT(chat_id) DO UPDATE SET expires_at=excluded.expires_at,is_active=1,reminded_3d=0,updated_at=excluded.updated_at").bind(String(p.chat_id),expiry,now(),p.id,reviewToken),
+    env.DB.prepare("UPDATE users SET referral_credit=referral_credit+? WHERE chat_id=(SELECT inviter_id FROM referrals WHERE invitee_id=? AND purchased=0 AND credited=0) AND EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?)").bind(bonus,String(p.chat_id),p.id,reviewToken),
+    env.DB.prepare("UPDATE referrals SET purchased=1,credited=1 WHERE invitee_id=? AND purchased=0 AND EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?)").bind(String(p.chat_id),p.id,reviewToken)
+  ]);
+  if(!(result?.[0]?.meta?.changes>0))return {ok:false,reason:'concurrent_or_duplicate'};
+  const saved=await env.DB.prepare('SELECT * FROM payments WHERE id=?').bind(p.id).first();
+  await log(env,p.chat_id,'bale_payment_approved',`payment_id=${p.id}; tracking=${trackingCode}; transaction=${tx}`);
+  return {ok:true,duplicate:false,payment:saved,trackingCode,expiry};
+}
+async function notifyBalePayment(env,paymentResult,baleChatId){
+  const p=paymentResult.payment,trackingCode=paymentResult.trackingCode;
+  const sub=await env.DB.prepare('SELECT expires_at FROM subscriptions WHERE chat_id=?').bind(String(p.chat_id)).first();
+  if(p.bale_notified_at)return;
+  const date=faDateTime(p.reviewed_at||now());
+  const expiry=faDateTime(paymentResult.expiry||sub?.expires_at||now());
+  const message=`✅ پرداخت شما با موفقیت انجام شد.\n\nکد پیگیری: ${trackingCode}\nمبلغ: ${Number(p.amount).toLocaleString('fa-IR')} تومان\nزمان پرداخت: ${date}\n\nاشتراک همیار فعال شد.\nپایان اشتراک: ${expiry}`;
+  const baleSent=await baleApi(env,'sendMessage',{chat_id:baleChatId,text:message});
+  if(!baleSent?.ok)throw Error('ارسال کد پیگیری به کاربر بله ناموفق بود: '+(baleSent?.description||'unknown'));
+  const soroushSent=await send(env,p.chat_id,`✅ پرداخت بله با موفقیت تأیید شد.\n\n🔎 کد پیگیری: ${trackingCode}\n💳 مبلغ: ${Number(p.amount).toLocaleString('fa-IR')} تومان\n🕒 زمان پرداخت: ${date}\n📅 پایان اشتراک: ${expiry}\n\nاشتراک شما در همیار فعال شد.`);
+  if(!soroushSent?.ok)throw Error('ارسال تأیید پرداخت به سروش ناموفق بود: '+(soroushSent?.description||'unknown'));
+  const adminId=String(env.ADMIN_ID||'');
+  if(adminId)await send(env,adminId,`💳 پرداخت موفق بله\nکاربر سروش: ${p.chat_id}\nکاربر بله: ${baleChatId}\nمبلغ: ${Number(p.amount).toLocaleString('fa-IR')} تومان\nکد پیگیری: ${trackingCode}\nشناسه تراکنش درگاه: ${p.transaction_id||'ارائه نشده'}\nزمان: ${date}`);
+  await env.DB.prepare('UPDATE payments SET bale_notified_at=? WHERE id=? AND bale_notified_at IS NULL').bind(now(),p.id).run();
+  await menu(env,p.chat_id);
+}
+async function baleUpdate(req,env,url){
+  const secret=env.BALE_WEBHOOK_SECRET;
+  if(!secret||url.pathname!==`/bale-webhook/${secret}`)return json({ok:false},403);
+  let u;try{u=await req.json()}catch{return json({ok:false},400)}
+  if(u.pre_checkout_query){
+    const q=u.pre_checkout_query,payload=String(q.invoice_payload||'');
+    const p=await env.DB.prepare("SELECT * FROM payments WHERE payment_ref=? AND gateway='bale' AND status='pending'").bind(payload).first();
+    const ok=!!p&&String(q.currency||'')==='IRR'&&Number(q.total_amount)===Number(p.amount)*10;
+    const answer=await baleApi(env,'answerPreCheckoutQuery',{pre_checkout_query_id:q.id,ok,...(!ok?{error_message:'درخواست پرداخت معتبر یا فعال نیست. دوباره از ربات همیار اقدام کنید.'}:{})});
+    return json({ok:!!answer.ok,accepted:ok});
+  }
+  const m=u.message;
+  if(m){
+    const cid=m.chat?.id;
+    if(m.successful_payment){
+      const pay=m.successful_payment;
+      const result=await approveBalePayment(env,String(pay.invoice_payload||''),cid,pay);
+      if(result.ok){if(!result.payment.bale_notified_at)await notifyBalePayment(env,result,cid);return json({ok:true,paid:true,duplicate:!!result.duplicate});}
+      await baleApi(env,'sendMessage',{chat_id:cid,text:'پرداخت دریافت شد، اما تطبیق سفارش انجام نشد. لطفاً با پشتیبانی همیار تماس بگیرید.'});
+      return json({ok:true,paid:false});
+    }
+    const txt=String(m.text||'').trim();
+    const match=txt.match(/^\/start(?:@\w+)?\s+pay_([A-Za-z0-9]+)$/);
+    if(match){
+      const ref=match[1],p=await env.DB.prepare("SELECT * FROM payments WHERE payment_ref=? AND gateway='bale' AND status='pending'").bind(ref).first();
+      if(!p)return baleApi(env,'sendMessage',{chat_id:cid,text:'این درخواست پرداخت معتبر نیست یا منقضی شده است. از ربات همیار دوباره درخواست پرداخت کنید.'}).then(()=>json({ok:true}));
+      await env.DB.prepare('UPDATE payments SET bale_chat_id=? WHERE id=?').bind(String(cid),p.id).run();
+      const amount=Number(p.amount)*10;
+      const inv=await baleApi(env,'sendInvoice',{chat_id:cid,title:'اشتراک همیار',description:`اشتراک ${Number(env.SUBSCRIPTION_DAYS||30)} روزه همیار`,payload:ref,provider_token:env.BALE_PROVIDER_TOKEN,currency:'IRR',prices:[{label:'اشتراک همیار',amount}],is_flexible:false});
+      if(!inv.ok)await baleApi(env,'sendMessage',{chat_id:cid,text:'ساخت فاکتور پرداخت ناموفق بود. لطفاً بعداً دوباره تلاش کنید.'});
+      return json({ok:true,invoice:!!inv.ok});
+    }
+    if(txt.startsWith('/start'))return baleApi(env,'sendMessage',{chat_id:cid,text:'سلام! برای خرید اشتراک، ابتدا از ربات همیار در سروش درخواست پرداخت با بله را ثبت کنید و سپس از لینک پرداخت وارد این بازو شوید.'}).then(()=>json({ok:true}));
+  }
+  return json({ok:true});
+}
+async function setupBale(req,env,url){
+  const key=req.headers.get('X-Admin-Key')||url.searchParams.get('key');
+  if(!env.ADMIN_DASHBOARD_KEY||key!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
+  if(!env.BALE_BOT_TOKEN||!env.BALE_WEBHOOK_SECRET||!env.BALE_PROVIDER_TOKEN)return json({error:'BALE_BOT_TOKEN، BALE_PROVIDER_TOKEN و BALE_WEBHOOK_SECRET را ابتدا در Secrets تنظیم کنید.'},400);
+  if(!/^[A-Za-z0-9_-]{24,128}$/.test(env.BALE_WEBHOOK_SECRET))return json({error:'BALE_WEBHOOK_SECRET باید حداقل ۲۴ نویسه معتبر داشته باشد.'},400);
+  const hook=`${url.origin}/bale-webhook/${env.BALE_WEBHOOK_SECRET}`;
+  const r=await baleApi(env,'setWebhook',{url:hook});
+  await env.DB.prepare(UPSERT_SETTING).bind('bale_webhook_active',r.ok?'1':'0').run();
+  return json({ok:!!r.ok,webhook_url:hook.replace(/\/bale-webhook\/.+$/,'/bale-webhook/***'),result:r});
+}
+async function revenuePanel(env,cid,mid){
+  const u=await user(env,cid);
+  if(!u?.revenue_terms_accepted_at){
+    const text='💰 به بخش درآمدزایی همیار خوش آمدید!\n\nبا دعوت دوستان به همیار می‌توانید اعتبار هدیه دریافت کنید.\n\n📌 شرایط و قوانین\n۱) لینک دعوت فقط پس از داشتن اشتراک فعال نمایش داده می‌شود.\n۲) دعوت زمانی موفق محسوب می‌شود که فرد دعوت‌شده با لینک اختصاصی شما ثبت‌نام کند و خرید اشتراک او با موفقیت تأیید شود.\n۳) اعتبار پس از تأیید پرداخت به حساب شما افزوده می‌شود.\n۴) حداقل مبلغ درخواست تسویه ۱۰۰٬۰۰۰ تومان است.\n۵) درخواست تسویه پس از بررسی مدیر انجام می‌شود و ثبت درخواست به‌معنای پرداخت قطعی نیست.\n۶) کاربران زیر ۱۸ سال برای تسویه باید با اطلاع و اجازه ولی قانونی اقدام کنند.\n۷) استفاده از دعوت‌نامه‌های جعلی، ثبت‌نام تکراری یا سوءاستفاده موجب لغو اعتبار می‌شود.\n\nبا انتخاب «می‌پذیرم» تأیید می‌کنید شرایط را خوانده‌اید.';
+    const buttons=[[btn('✅ شرایط را می‌پذیرم','rev:accept')],[btn('❌ فعلاً نمی‌پذیرم','rev:decline')],[btn('🏠 منوی اصلی','m:home')]];
+    return mid?edit(env,cid,mid,text,buttons):inline(env,cid,text,buttons);
+  }
+  if(!(await active(env,cid))){
+    const text='🔒 برای فعال شدن پنل درآمدزایی، باید اشتراک فعال داشته باشید.\n\nپس از خرید اشتراک، دوباره وارد بخش درآمدزایی شوید.';
+    const buttons=[[btn('💳 خرید اشتراک','m:payment')],[btn('🏠 منوی اصلی','m:home')]];
+    return mid?edit(env,cid,mid,text,buttons):inline(env,cid,text,buttons);
+  }
+  const code=await ensureReferralCode(env,cid);
+  const balance=await env.DB.prepare('SELECT COALESCE(referral_credit,0) AS credit FROM users WHERE chat_id=?').bind(String(cid)).first();
+  const stats=await env.DB.prepare('SELECT COUNT(*) total,COALESCE(SUM(purchased),0) bought FROM referrals WHERE inviter_id=?').bind(String(cid)).first();
+  const link=`https://splus.ir/${env.BOT_USERNAME||'hamyarr_bot'}?start=ref_${code}`;
+  const credit=Number(balance?.credit||0),total=Number(stats?.total||0),bought=Number(stats?.bought||0);
+  const text=`💰 پنل درآمدزایی همیار\n\n💳 اعتبار قابل تسویه\n${credit.toLocaleString('fa-IR')} تومان\n\n👥 آمار دعوت‌ها\nدعوت‌شده: ${total.toLocaleString('fa-IR')} نفر\nخریدار اشتراک: ${bought.toLocaleString('fa-IR')} نفر\n\n🔑 کد دعوت اختصاصی شما\n${code}\n\n🔗 لینک دعوت\n${link}\n\nحداقل درخواست تسویه: ${Number(env.MIN_WITHDRAW||100000).toLocaleString('fa-IR')} تومان`;
+  const buttons=[[btn('💸 درخواست تسویه','m:withdraw')],[btn('🔄 به‌روزرسانی اعتبار','m:invite')],[btn('🏠 منوی اصلی','m:home')]];
+  return mid?edit(env,cid,mid,text,buttons):inline(env,cid,text,buttons);
+}
+async function examDistinct(env,field,filters={}){
+  const allowed=['grade','subject','chapter','section'];if(!allowed.includes(field))throw Error('فیلتر نامعتبر است.');
+  const clauses=[],values=[];for(const f of allowed){if(f===field)break;const v=String(filters[f]||'').trim();if(v){clauses.push(`${f}=?`);values.push(v)}}
+  const sql=`SELECT DISTINCT ${field} AS value FROM quiz_questions ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY ${field}`;
+  const r=await env.DB.prepare(sql).bind(...values).all();return (r.results||[]).map(x=>String(x.value||'')).filter(Boolean);
+}
+async function examShow(env,cid,mid,title,stage,options,payload){
+  if(!options.length){await clearState(env,cid);return send(env,cid,'برای این محدوده هنوز سؤالی در بانک همیار ثبت نشده است. لطفاً محدوده دیگری انتخاب کنید.');}
+  await state(env,cid,'exam_flow',{...payload,stage,options});
+  const buttons=options.map((o,i)=>[btn(o.label,`ex:${stage}:${i}`)]);buttons.push([btn('❌ لغو آزمون','m:home')]);
+  return mid?edit(env,cid,mid,title,buttons):inline(env,cid,title,buttons);
+}
+async function examStart(env,cid,mid){
+  const grades=await examDistinct(env,'grade');
+  return examShow(env,cid,mid,'🧪 ساخت آزمون همیار\n\nپایه تحصیلی را انتخاب کنید:','grade',grades.map(value=>({value,label:value})),{});
+}
+async function examGenerateForStudent(env,cid,p,count,duration){
+  const fields=['grade','subject','chapter','section','difficulty'],clauses=[],values=[];
+  for(const f of fields){const v=String(p[f]||'').trim();if(v){clauses.push(`${f}=?`);values.push(v)}}
+  if(!clauses.length)throw Error('محدوده آزمون انتخاب نشده است.');
+  const result=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE ${clauses.join(' AND ')}`).bind(...values).all();
+  const pool=result.results||[];
+  if(pool.length<count){
+    const choices=[1,2,3,4,5,10,15,20].filter((n,i,a)=>n<=pool.length&&a.indexOf(n)===i);
+    if(!choices.length)return send(env,cid,`برای محدوده انتخاب‌شده فقط ${pool.length} سؤال موجود است. لطفاً محدوده دیگری انتخاب کنید.`,true);
+    const opts=choices.map(n=>({value:n,label:`${n} سؤال`}));
+    await examShow(env,cid,null,`برای این محدوده ${pool.length} سؤال موجود است. تعداد کمتری انتخاب کنید:`,'count',opts,{...p,available:pool.length,duration_minutes:duration});
+    return;
+  }
+  const history=await env.DB.prepare('SELECT question_id FROM exam_question_history WHERE chat_id=? ORDER BY used_at DESC LIMIT 500').bind(String(cid)).all();
+  const used=new Set((history.results||[]).map(x=>Number(x.question_id)));
+  const fresh=pool.filter(q=>!used.has(Number(q.id)));
+  const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];}return a;};
+  shuffle(fresh);shuffle(pool);
+  const chosen=(fresh.length>=count?fresh.slice(0,count):fresh.concat(pool.filter(q=>!fresh.some(f=>Number(f.id)===Number(q.id)))).slice(0,count-fresh.length));
+  const meta={...p,duration_minutes:duration,chat_id:String(cid),brand:'همیار بات | @hamyarr_bot'};
+  for(const q of chosen)await env.DB.prepare('INSERT OR REPLACE INTO exam_question_history(chat_id,question_id,used_at) VALUES(?,?,?)').bind(String(cid),Number(q.id),now()).run();
+  await env.DB.prepare('DELETE FROM exam_question_history WHERE chat_id=? AND rowid NOT IN (SELECT rowid FROM exam_question_history WHERE chat_id=? ORDER BY used_at DESC LIMIT 500)').bind(String(cid),String(cid)).run();
+  const html=buildOfflineExamHtml(chosen,meta),bytes=new TextEncoder().encode(html);
+  const caption=`🧪 آزمون شما آماده شد\n📚 ${p.grade} | ${p.subject}\n📝 ${count} سؤال | ⏱ ${duration} دقیقه\n\nساخته‌شده توسط همیار بات`;
+  await sendBinaryDocument(env,cid,bytes,`hamyar-exam-${Date.now()}.html`,caption);
+  await log(env,cid,'student_exam_sent',`grade=${p.grade}; subject=${p.subject}; count=${count}; difficulty=${p.difficulty||'all'}`);
+  await clearState(env,cid);
+}
+async function handleExamCallback(env,cid,mid,data){
+  const st=await getState(env,cid);if(st.action!=='exam_flow')return send(env,cid,'مرحله ساخت آزمون منقضی شده است. از منوی همیار دوباره شروع کنید.');
+  const p=st.payload||{},parts=data.split(':'),stage=parts[1],idx=Number(parts[2]);
+  if(!Number.isInteger(idx)||idx<0||!Array.isArray(p.options)||idx>=p.options.length)return send(env,cid,'انتخاب نامعتبر است؛ لطفاً دوباره از منوی آزمون شروع کنید.');
+  const selected=p.options[idx];
+  if(stage==='grade'){
+    p.grade=selected.value;const subjects=await examDistinct(env,'subject',p);
+    return examShow(env,cid,mid,`پایه ${p.grade} انتخاب شد.\n\nدرس موردنظر را انتخاب کنید:`,'subject',subjects.map(value=>({value,label:value})),p);
+  }
+  if(stage==='subject'){
+    p.subject=selected.value;const chapters=await examDistinct(env,'chapter',p);
+    return examShow(env,cid,mid,`درس ${p.subject}\n\nفصل موردنظر را انتخاب کنید:`,'chapter',[{value:'',label:'همه فصل‌ها'},...chapters.map(value=>({value,label:value}))],p);
+  }
+  if(stage==='chapter'){
+    p.chapter=selected.value;const sections=await examDistinct(env,'section',p);
+    return examShow(env,cid,mid,'بخش موردنظر را انتخاب کنید:','section',[{value:'',label:'همه بخش‌ها'},...sections.map(value=>({value,label:value}))],p);
+  }
+  if(stage==='section'){
+    p.section=selected.value;
+    const levels=[{value:'',label:'همه سطح‌ها'},{value:'آسان',label:'آسان'},{value:'متوسط',label:'متوسط'},{value:'سخت',label:'سخت'}];
+    return examShow(env,cid,mid,'سطح دشواری آزمون را انتخاب کنید:','difficulty',levels,p);
+  }
+  if(stage==='difficulty'){
+    p.difficulty=selected.value;
+    const filters=['grade','subject','chapter','section','difficulty'],where=[],args=[];for(const f of filters){if(p[f]){where.push(`${f}=?`);args.push(p[f])}}
+    const countRow=await env.DB.prepare(`SELECT COUNT(*) AS n FROM quiz_questions WHERE ${where.join(' AND ')}`).bind(...args).first();
+    const available=Number(countRow?.n||0);if(!available){await clearState(env,cid);return send(env,cid,'در این محدوده سؤالی با این سطح دشواری ثبت نشده است. دوباره آزمون را با سطح دیگری بسازید.');}
+    const counts=[5,10,15,20].filter(n=>n<=available);if(!counts.includes(available)&&available<5)counts.push(available);
+    p.available=available;
+    return examShow(env,cid,mid,`تعداد سؤال را انتخاب کنید.\n\nسؤال موجود در این محدوده: ${available}`,'count',counts.sort((a,b)=>a-b).map(n=>({value:n,label:`${n} سؤال`})),p);
+  }
+  if(stage==='count'){
+    p.count=Number(selected.value);const durations=[15,20,30,45,60];
+    return examShow(env,cid,mid,`تعداد ${p.count} سؤال انتخاب شد.\n\nمدت آزمون را انتخاب کنید:`,'duration',durations.map(n=>({value:n,label:`${n} دقیقه`})),p);
+  }
+  if(stage==='duration'){
+    const duration=Number(selected.value),count=Number(p.count);await send(env,cid,'⏳ در حال آماده‌سازی آزمون شما...');
+    try{return await examGenerateForStudent(env,cid,p,count,duration)}catch(e){await log(env,cid,'student_exam_error',String(e),'error');await clearState(env,cid);return send(env,cid,'ساخت یا ارسال فایل آزمون با خطا روبه‌رو شد: '+String(e.message||e).slice(0,220));}
+  }
+  return send(env,cid,'مرحله ناشناخته است.');
+}
+
+async function handleCallback(env,cb){let m=cb.message||{},cid=m.chat?.id,mid=m.message_id,data=cb.data||'';if(!cid)return;bg(env,api(env,'answerCallbackQuery',{callback_query_id:cb.id}));log(env,cid,'callback',data);let u=await user(env,cid),admin=await isAdmin(env,cid),reviewAction=data==='a:payments'||data.startsWith('a:payok:')||data.startsWith('a:payno:'),payReviewer=admin||(reviewAction&&await canReviewPayments(env,cid));if(u?.is_blocked&&!admin)return send(env,cid,'⛔ دسترسی حساب شما محدود شده است.');if(data.startsWith('reg:type:')){let kind=data.split(':')[2];if(!['student','free'].includes(kind))return;await env.DB.prepare('UPDATE users SET user_type=?,grade=?,field=?,is_approved=1 WHERE chat_id=?').bind(kind,kind==='free'?'':'', '',String(cid)).run();if(kind==='student'){await edit(env,cid,mid,'پایه تحصیلی را انتخاب کنید:',GRADES.map(g=>[btn(g,'reg:grade:'+g)]))}else await menu(env,cid,mid);return}if(data.startsWith('reg:grade:')){let g=data.slice(10);if(!GRADES.includes(g))return;await env.DB.prepare('UPDATE users SET grade=? WHERE chat_id=?').bind(g,String(cid)).run();await menu(env,cid,mid);return}if(!admin&&!payReviewer&&!authenticated(u))return start(env,cid,mid);
+if(data==='m:exam'){if(u?.user_type!=='student')return send(env,cid,'این بخش مخصوص حساب دانش‌آموزی است.');if(!(await active(env,cid)))return requireSub(env,cid,mid);return examStart(env,cid,mid)}if(data.startsWith('ex:'))return handleExamCallback(env,cid,mid,data);if(data==='m:home'){await clearState(env,cid);return menu(env,cid,mid)}if(data==='m:payment')return paymentMenu(env,cid,mid);if(data==='p:bale'){
+  if(!env.BALE_BOT_USERNAME||!env.BALE_PROVIDER_TOKEN)return send(env,cid,'درگاه بله هنوز توسط مدیر پیکربندی نشده است.');
+  const paymentRef=crypto.randomUUID().replace(/-/g,'');
+  const amountToman=Number(env.SUBSCRIPTION_PRICE||99000),amountRial=amountToman*10;
+  await env.DB.prepare("INSERT INTO payments(chat_id,amount,status,created_at,receipt_type,gateway,payment_ref) VALUES(?,?,'pending',?,'invoice','bale',?)").bind(String(cid),amountToman,now(),paymentRef).run();
+  const link=`https://ble.ir/${env.BALE_BOT_USERNAME}?start=pay_${paymentRef}`;
+  return inline(env,cid,`برای پرداخت امن، وارد بازوی رسمی همیار در بله شوید و فاکتور کیف پول را پرداخت کنید.\n\nمبلغ: ${amountToman.toLocaleString('fa-IR')} تومان (${amountRial.toLocaleString('fa-IR')} ریال)`,[[{text:'باز کردن پرداخت در بله',url:link}],[btn('↩️ بازگشت','m:payment')]]);
+}
+if(data==='p:receipt'){await state(env,cid,'receipt_wait');return send(env,cid,'ارسال فیش دستی غیرفعال است؛ لطفاً از پرداخت کیف پول بله استفاده کنید.')}if(data==='m:profile'){let exp=await env.DB.prepare('SELECT expires_at,updated_at FROM subscriptions WHERE chat_id=?').bind(String(cid)).first();const isActive=await active(env,cid);const expiry=exp?.expires_at?faDateTime(exp.expires_at):'—';const started=exp?.updated_at?faDateTime(exp.updated_at):'—';return edit(env,cid,mid,`👤 پروفایل\nنام: ${u.first_name||'—'}\nنوع حساب: ${u.user_type}\nپایه: ${u.grade||'—'}\nرشته: ${u.field||'—'}\nوضعیت اشتراک: ${isActive?'فعال':'غیرفعال'}\nتاریخ شروع/تمدید: ${started}\nتاریخ و ساعت پایان: ${expiry}` ,[[btn('🏠 منوی اصلی','m:home')]])}if(data==='m:motivation')return motivation(env,cid);if(data==='m:tools'){if(!(await active(env,cid)))return requireSub(env,cid,mid);return showTools(env,cid,mid)}if(data==='m:lessons'||data==='m:samples')return contentMenu(env,cid,mid,data==='m:lessons'?'note':'sample');if(data==='m:invite')return revenuePanel(env,cid,mid);if(data==='rev:accept'){await env.DB.prepare('UPDATE users SET revenue_terms_accepted_at=COALESCE(revenue_terms_accepted_at,?) WHERE chat_id=?').bind(now(),String(cid)).run();return revenuePanel(env,cid,mid)}if(data==='rev:decline')return edit(env,cid,mid,'شرایط درآمدزایی پذیرفته نشد. هر زمان خواستید می‌توانید دوباره وارد این بخش شوید.',[[btn('↩️ بازگشت به درآمدزایی','m:invite')],[btn('🏠 منوی اصلی','m:home')]]);if(data==='m:withdraw'){const revUser=await user(env,cid);if(!revUser?.revenue_terms_accepted_at)return revenuePanel(env,cid,mid);if(!(await active(env,cid)))return revenuePanel(env,cid,mid);const bal=await env.DB.prepare('SELECT COALESCE(referral_credit,0) credit FROM users WHERE chat_id=?').bind(String(cid)).first();const amount=Number(bal?.credit||0);if(amount<Number(env.MIN_WITHDRAW||100000))return send(env,cid,`حداقل مبلغ درخواست تسویه ۱۰۰٬۰۰۰ تومان است.\nاعتبار فعلی شما: ${amount.toLocaleString('fa-IR')} تومان`);await state(env,cid,'withdraw_card',{amount});return send(env,cid,`مبلغ قابل تسویه: ${amount.toLocaleString('fa-IR')} تومان\nلطفاً شماره کارت ۱۶ رقمی خود یا ولی قانونی‌تان را با اجازه ایشان ارسال کنید. اطلاعات کارت فقط برای بررسی تسویه به مدیر فرستاده می‌شود:`)}
+
+if(data.startsWith('c:s:')){if(!(await active(env,cid)))return requireSub(env,cid,mid);let [, ,kind,index]=data.split(':'),st=await getState(env,cid),subject=st.payload.subjects?.[Number(index)];if(!subject)return send(env,cid,'فهرست منقضی شده است؛ دوباره انتخاب کنید.');let chapters=await env.DB.prepare('SELECT chapter,MIN(chapter_order) AS ord FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=? GROUP BY chapter ORDER BY ord,chapter').bind(kind,u.grade,u.field||'',subject).all();if(!chapters.results.length){let files=await env.DB.prepare('SELECT * FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=? ORDER BY display_order,id').bind(kind,u.grade,u.field||'',subject).all();await clearState(env,cid);return sendContent(env,cid,files.results)}const hasCustomOrder=chapters.results.some(x=>Number(x.ord||0)!==0);const ordered=hasCustomOrder?chapters.results.map(x=>x.chapter):sortChapters(chapters.results.map(x=>x.chapter));await state(env,cid,'nav_chapter',{kind,subject,chapters:ordered});return edit(env,cid,mid,'فصل موردنظر را انتخاب کنید:',ordered.map((chapter,i)=>[btn('📖 '+chapter,`c:c:${i}`)]))}if(data.startsWith('c:c:')){let st=await getState(env,cid),chapter=st.payload.chapters?.[Number(data.split(':')[2])];if(!chapter)return send(env,cid,'فهرست منقضی شده است.');let files=await env.DB.prepare('SELECT * FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=? AND chapter=? ORDER BY display_order,id').bind(st.payload.kind,u.grade,u.field||'',st.payload.subject,chapter).all();await clearState(env,cid);return sendContent(env,cid,files.results)}
+if(data.startsWith('t:')){if(!(await active(env,cid)))return requireSub(env,cid,mid);let a=data.slice(2);if(a==='done'){let st=await getState(env,cid);if(!['merge','img2pdf'].includes(st.action)||!st.payload.files?.length)return send(env,cid,'فایلی دریافت نشده است.');await state(env,cid,'processing',st.payload);return runProcessor(env,cid,st.action,st.payload)}if(['merge','img2pdf'].includes(a)){await state(env,cid,a,{files:[]});return inline(env,cid,'فایل‌ها را ارسال کنید؛ پس از پایان، دکمه پردازش را بزنید.',[[btn('✅ اتمام و پردازش','t:done')],[btn('❌ لغو','m:home')]])}if(a==='split'){await state(env,cid,'split_wait');return send(env,cid,'فایل PDF را ارسال کنید.')}if(a==='pdf2img'){await state(env,cid,'pdf2img_wait');return send(env,cid,`فایل PDF را ارسال کنید؛ سقف ${env.MAX_PDF_PAGES||300} صفحه.`)}if(a==='translate'){await state(env,cid,'translate_wait');return send(env,cid,'متن موردنظر برای ترجمه را ارسال کنید.')}}
+if(data.startsWith('a:payok:')||data.startsWith('a:payno:')){
+  if(!admin&&!payReviewer)return send(env,cid,'⛔ اجازه بررسی پرداخت را ندارید.');
+  const id=Number(data.split(':')[2]);
+  if(!Number.isSafeInteger(id)||id<=0)return send(env,cid,'شناسه پرداخت نامعتبر است.');
+  const payment=await env.DB.prepare("SELECT * FROM payments WHERE id=? AND COALESCE(gateway,'manual')<>'bale'").bind(id).first();
+  if(!payment||payment.status!=='pending')return send(env,cid,'این پرداخت قبلاً بررسی شده یا وجود ندارد.');
+  const approved=data.startsWith('a:payok:');
+  const reviewedAt=now();
+  const token=crypto.randomUUID();
+  if(!approved){
+    const r=await env.DB.prepare("UPDATE payments SET status='rejected',reviewed_at=? WHERE id=? AND status='pending'").bind(reviewedAt,id).run();
+    if(!(r.meta?.changes>0))return send(env,cid,'این پرداخت هم‌زمان بررسی شده است.');
+    await log(env,cid,'payment_rejected',`payment_id=${id}; user=${payment.chat_id}`);
+    await send(env,payment.chat_id,'پرداخت تأیید نشد.');
+    return send(env,cid,'پرداخت رد شد.');
+  }
+  const configuredDays=Number(env.SUBSCRIPTION_DAYS||30);const days=Number.isFinite(configuredDays)?Math.max(1,Math.min(3650,Math.floor(configuredDays))):30;
+  const old=await env.DB.prepare('SELECT expires_at FROM subscriptions WHERE chat_id=? AND is_active=1').bind(String(payment.chat_id)).first();
+  const base=old?.expires_at&&Date.parse(old.expires_at)>Date.now()?Date.parse(old.expires_at):Date.now();
+  const expiry=new Date(base+days*86400000).toISOString();
+  const result=await env.DB.batch([
+    env.DB.prepare("UPDATE payments SET status='approved',reviewed_at=?,review_token=? WHERE id=? AND status='pending'").bind(reviewedAt,token,id),
+    env.DB.prepare("INSERT INTO subscriptions(chat_id,expires_at,is_active,reminded_3d,updated_at) SELECT ?,?,1,0,? WHERE EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?) ON CONFLICT(chat_id) DO UPDATE SET expires_at=excluded.expires_at,is_active=1,reminded_3d=0,updated_at=excluded.updated_at").bind(String(payment.chat_id),expiry,token,id,token),
+    env.DB.prepare("UPDATE users SET referral_credit=referral_credit+? WHERE chat_id=(SELECT inviter_id FROM referrals WHERE invitee_id=? AND purchased=0 AND credited=0) AND EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?)").bind(Number(env.REFERRAL_BONUS||50000),String(payment.chat_id),id,token),
+    env.DB.prepare("UPDATE referrals SET purchased=1,credited=1 WHERE invitee_id=? AND purchased=0 AND EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?)").bind(String(payment.chat_id),id,token)
+  ]);
+  if(!(result?.[0]?.meta?.changes>0))return send(env,cid,'این پرداخت هم‌زمان توسط مدیر دیگری بررسی شده است.');
+  await log(env,cid,'payment_approved',`payment_id=${id}; user=${payment.chat_id}`);
+  await send(env,payment.chat_id,'✅ پرداخت تأیید شد؛ اشتراک شما فعال شد.');
+  await menu(env,payment.chat_id);
+  return send(env,cid,'پرداخت تأیید و اشتراک فعال شد.');
+}
+if(data==='a:payments'&&(admin||payReviewer)){
+  const pending=await env.DB.prepare("SELECT p.*,u.first_name FROM payments p LEFT JOIN users u USING(chat_id) WHERE p.status='pending' AND COALESCE(p.gateway,'manual')<>'bale' ORDER BY p.id LIMIT 30").all();
+  if(!pending.results.length)return send(env,cid,'پرداخت در انتظار بررسی وجود ندارد.');
+  for(const item of pending.results){
+    await inline(env,cid,`فیش #${item.id} | ${item.first_name||''} (${item.chat_id}) | ${item.amount} تومان`,[[btn('تأیید','a:payok:'+item.id),btn('رد','a:payno:'+item.id)]]);
+    if(item.receipt_file_id)await api(env,item.receipt_type==='document'?'sendDocument':'sendPhoto',{chat_id:cid,[item.receipt_type==='document'?'document':'photo']:item.receipt_file_id});
+  }
+  return;
+}
+if(admin&&data.startsWith('a:withdrawok:')){const id=Number(data.split(':')[2]);const w=await env.DB.prepare("SELECT chat_id FROM withdrawals WHERE id=? AND status='pending'").bind(id).first();if(!w)return send(env,cid,'درخواست قبلاً بررسی شده است.');const r=await env.DB.prepare("UPDATE withdrawals SET status='paid',reviewed_at=? WHERE id=? AND status='pending'").bind(now(),id).run();if(r.meta?.changes>0)await send(env,w.chat_id,'✅ درخواست تسویه شما توسط مدیر تأیید و به‌عنوان پرداخت‌شده ثبت شد.');return send(env,cid,r.meta?.changes?'تسویه به‌عنوان انجام‌شده ثبت شد.':'درخواست قبلاً بررسی شده است.')}
+if(admin&&data.startsWith('a:withdrawno:')){const id=Number(data.split(':')[2]);const w=await env.DB.prepare("SELECT * FROM withdrawals WHERE id=? AND status='pending'").bind(id).first();if(!w)return send(env,cid,'درخواست قبلاً بررسی شده است.');const r=await env.DB.prepare("UPDATE withdrawals SET status='rejected',reviewed_at=? WHERE id=? AND status='pending'").bind(now(),id).run();if(r.meta?.changes>0){await env.DB.prepare("UPDATE users SET referral_credit=referral_credit+? WHERE chat_id=?").bind(w.amount,w.chat_id).run();await send(env,w.chat_id,'درخواست تسویه رد شد و اعتبار به کیف پول شما بازگشت.')}return send(env,cid,'درخواست رد شد.')}
+if(admin){if(data==='a:users'){const r=await env.DB.prepare("SELECT chat_id,first_name FROM users ORDER BY created_at DESC LIMIT 30").all();return edit(env,cid,mid,'کاربر موردنظر را انتخاب کنید:',r.results.map(x=>[btn(`${x.first_name||'بدون نام'} | ${x.chat_id}`,'a:user:'+x.chat_id)]))}
+if(data.startsWith('a:user:')){const target=data.slice(7),r=await env.DB.prepare("SELECT u.*,s.expires_at,s.is_active FROM users u LEFT JOIN subscriptions s USING(chat_id) WHERE u.chat_id=?").bind(target).first();if(!r)return send(env,cid,'کاربر پیدا نشد.');return edit(env,cid,mid,`کاربر: ${r.first_name||'—'}\nشناسه: ${target}\nپایه: ${r.grade||'—'}\nاشتراک: ${r.is_active&&r.expires_at?'فعال':'غیرفعال'}\nاعتبار: ${Number(r.referral_credit||0)} تومان`,[[btn('فعال‌سازی ۳۰ روزه','a:subon:'+target)],[btn('لغو اشتراک','a:suboff:'+target)],[btn('حذف اطلاعات کاربر','a:userdel:'+target)],[btn('↩️ بازگشت','a:users')]])}
+if(data.startsWith('a:subon:')){const target=data.slice(8);await activate(env,target,30);return send(env,cid,'اشتراک کاربر برای ۳۰ روز فعال شد.')}
+if(data.startsWith('a:suboff:')){const target=data.slice(9);await env.DB.prepare("UPDATE subscriptions SET is_active=0,updated_at=? WHERE chat_id=?").bind(now(),target).run();return send(env,cid,'اشتراک کاربر لغو شد.')}
+if(data.startsWith('a:userdel:')){const target=data.slice(10);await deleteUserData(env,target);return send(env,cid,'اطلاعات کاربر حذف شد.')}
+if(data==='a:home')return adminMenu(env,cid,mid);if(data==='a:adddone'){let st=await getState(env,cid);if(st.action==='admin_file'){await clearState(env,cid);await send(env,cid,'✅ ثبت فایل‌ها به پایان رسید.');return adminMenu(env,cid)}return send(env,cid,'فرایند افزودن فایلی فعال نیست.')}if(data.startsWith('a:add:')){let kind=data.split(':')[2];if(!['note','sample'].includes(kind))return;await state(env,cid,'admin_grade',{kind});return edit(env,cid,mid,'پایه را انتخاب کنید:',GRADES.map(g=>[btn(g,'a:grade:'+g)]))}
+if(data.startsWith('a:grade:')){let st=await getState(env,cid),grade=data.slice(8);if(st.action!=='admin_grade'||!GRADES.includes(grade))return;st.payload.grade=grade;st.payload.field='';return adminSubjectChoices(env,cid,mid,st.payload)}
+
+if(data==='a:subject:new'){let st=await getState(env,cid);if(st.action!=='admin_subject_choice')return;await state(env,cid,'admin_subject',st.payload);return send(env,cid,'نام دسته / درس جدید را ارسال کنید:')}
+if(data.startsWith('a:subject:existing:')){let st=await getState(env,cid),i=Number(data.split(':')[3]),subject=st.payload.subjects?.[i];if(st.action!=='admin_subject_choice'||!subject)return;st.payload.subject=subject;return adminChapterChoices(env,cid,mid,st.payload)}
+if(data==='a:chapter:new'){let st=await getState(env,cid);if(st.action!=='admin_chapter_choice')return;await state(env,cid,'admin_chapter',st.payload);return send(env,cid,'نام فصل یا بخش جدید را ارسال کنید:')}
+if(data.startsWith('a:chapter:existing:')){let st=await getState(env,cid),i=Number(data.split(':')[3]),chapter=st.payload.chapters?.[i];if(st.action!=='admin_chapter_choice'||!chapter)return;st.payload.chapter=chapter;return beginAdminFiles(env,cid,st.payload)}if(data==='a:manage')return edit(env,cid,mid,'نوع محتوا:',[[btn('درسنامه','a:manage:note')],[btn('نمونه‌سؤال','a:manage:sample')]]);if(data.startsWith('a:manage:')){await state(env,cid,'admin_manage_grade',{kind:data.split(':')[2]});return edit(env,cid,mid,'پایه:',GRADES.map(g=>[btn(g,'a:managegrade:'+g)]))}if(data.startsWith('a:managegrade:')){let st=await getState(env,cid),g=data.slice(14);let r=await env.DB.prepare('SELECT * FROM notes WHERE kind=? AND grade=? ORDER BY id DESC LIMIT 40').bind(st.payload.kind,g).all();return edit(env,cid,mid,'برای حذف انتخاب کنید:',r.results.map(n=>[btn(`${n.title} | ${n.subject}/${n.chapter}`,`a:del:${n.id}`)]))}if(data.startsWith('a:del:')){await env.DB.prepare('DELETE FROM notes WHERE id=?').bind(Number(data.slice(6))).run();await log(env,cid,'content_deleted',data.slice(6));return send(env,cid,'محتوا حذف شد.')}if(data==='a:stats'){let s=await stats(env);return send(env,cid,`کاربران: ${s.users}\nاشتراک فعال: ${s.active_subscriptions}\nپرداخت در انتظار: ${s.pending_payments}`)}if(data==='a:setpay'){await state(env,cid,'admin_pay_id_wait');return send(env,cid,'شناسه عددی مدیر بررسی فیش را ارسال کنید.')}}}
+async function getSoroushFile(env,fileId,maxBytes=Number(env.MAX_UPLOAD_MB||40)*1024*1024){
+  const meta=await api(env,'getFile',{file_id:fileId});
+  if(!meta?.ok)throw Error(meta?.description||'دریافت مشخصات فایل از سروش ناموفق بود');
+  const fileSize=Number(meta.result?.file_size||meta.result?.fileSize||0);
+  if(fileSize>maxBytes)throw Error('حجم فایل از سقف مجاز بیشتر است.');
+  const path=meta.result?.file_path||meta.result?.filePath||meta.result?.path;
+  if(!path)throw Error('API سروش مسیر دانلود فایل را برنگرداند؛ قالب پاسخ getFile باید بررسی شود.');
+  const url=path.startsWith('http')?path:`https://api.splus.ir/file/bot${env.BOT_TOKEN}/${String(path).replace(/^\//,'')}`;
+  const r=await fetch(url,{signal:AbortSignal.timeout(30000)});
+  if(!r.ok)throw Error(`دانلود فایل از سروش ناموفق بود (${r.status})`);
+  const declared=Number(r.headers.get('content-length')||0);
+  if(declared>maxBytes)throw Error('حجم فایل از سقف مجاز بیشتر است.');
+  const bytes=new Uint8Array(await r.arrayBuffer());
+  if(bytes.byteLength>maxBytes)throw Error('حجم فایل از سقف مجاز بیشتر است.');
+  return bytes;
+}
+async function sendBinaryDocument(env,cid,bytes,filename,caption='فایل آماده شد.'){
+  const form=new FormData();form.set('chat_id',String(cid));form.set('caption',caption);
+  form.set('document',new Blob([bytes],{type:'application/octet-stream'}),filename);
+  const r=await fetch(`https://api.splus.ir/bot${env.BOT_TOKEN}/sendDocument`,{method:'POST',body:form,signal:AbortSignal.timeout(30000)});
+  const j=await r.json().catch(()=>({ok:false,description:'پاسخ نامعتبر هنگام ارسال فایل'}));
+  if(!r.ok||!j.ok)throw Error(j.description||`ارسال فایل ناموفق بود (${r.status})`);
+  return j;
+}
+async function translateAndSend(env,cid,text){
+  if(text.length>4500)return send(env,cid,'متن بیش از ۴۵۰۰ نویسه است. لطفاً آن را کوتاه‌تر کنید.');
+  const chunks=[];let rest=String(text).trim();
+  while(rest.length>0){
+    if(rest.length<=1200){chunks.push(rest);break;}
+    let cut=rest.lastIndexOf('\n',1200);if(cut<500)cut=rest.lastIndexOf(' ',1200);if(cut<300)cut=1200;
+    chunks.push(rest.slice(0,cut));rest=rest.slice(cut).trim();
+  }
+  const requestJson=async(url,body,headers={})=>{
+    const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body),signal:AbortSignal.timeout(18000)});
+    const j=await r.json().catch(()=>null);if(!r.ok||!j)throw Error(j?.error||j?.message||`HTTP ${r.status}`);return j;
+  };
+  const translateChunk=async(q)=>{
+    const errors=[];
+    if(env.TRANSLATE_URL){try{const j=await requestJson(env.TRANSLATE_URL,{q,source:'auto',target:'fa',format:'text'});const v=j.translatedText||j.translation||j.translated_text;if(v)return String(v);throw Error('پاسخ سرویس اصلی فاقد متن ترجمه بود');}catch(e){errors.push('custom:'+String(e).slice(0,100));}}
+    if(env.LIBRETRANSLATE_URL){try{const j=await requestJson(env.LIBRETRANSLATE_URL.replace(/\/$/,'')+'/translate',{q,source:'auto',target:'fa',format:'text'},env.LIBRETRANSLATE_API_KEY?{'x-api-key':env.LIBRETRANSLATE_API_KEY}:{});if(j.translatedText)return String(j.translatedText);throw Error('پاسخ LibreTranslate خالی بود');}catch(e){errors.push('libre:'+String(e).slice(0,100));}}
+    try{
+      const url='https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q='+encodeURIComponent(q);
+      const r=await fetch(url,{signal:AbortSignal.timeout(18000),headers:{'accept':'application/json'}});if(!r.ok)throw Error('Google HTTP '+r.status);const j=await r.json();const v=Array.isArray(j?.[0])?j[0].map(x=>x?.[0]||'').join(''):'';if(v.trim())return v;throw Error('Google پاسخ ترجمه خالی داد');
+    }catch(e){errors.push('google:'+String(e).slice(0,100));}
+    try{
+      const url='https://api.mymemory.translated.net/get?q='+encodeURIComponent(q)+'&langpair=autodetect%7Cfa';
+      const r=await fetch(url,{signal:AbortSignal.timeout(18000)});const j=await r.json().catch(()=>null);if(r.ok&&j?.responseStatus===200&&j.responseData?.translatedText)return String(j.responseData.translatedText);throw Error(j?.responseDetails||'MyMemory پاسخ معتبر نداد');
+    }catch(e){errors.push('mymemory:'+String(e).slice(0,100));}
+    throw Error(errors.join(' | ')||'همه سرویس‌های ترجمه ناموفق بودند');
+  };
+  try{
+    const out=[];for(const chunk of chunks)out.push(await translateChunk(chunk));
+    const result=out.join('\n');await log(env,cid,'translation_completed',`${text.length} chars; chunks=${chunks.length}`);
+    return send(env,cid,'🌐 ترجمه فارسی:\n\n'+result);
+  }catch(e){await log(env,cid,'translation_error',String(e),'error');return send(env,cid,'⚠️ ترجمه انجام نشد. خطا در سرویس‌های ترجمه ثبت شد؛ لطفاً کمی بعد دوباره تلاش کنید.');}
+}
+async function runProcessor(env,cid,action,payload){
+  if(!(await active(env,cid)))return requireSub(env,cid);
+  try{
+    const max=Number(env.MAX_UPLOAD_MB||40)*1024*1024;
+    const load=async f=>{
+      const b=await getSoroushFile(env,f.file_id,max);
+      if(b.byteLength>max)throw Error('حجم یکی از فایل‌ها از سقف مجاز بیشتر است.');
+      if(!b.byteLength)throw Error('فایل خالی است.');
+      return b;
+    };
+    let output,filename='hamyar-output.pdf',caption='✅ فایل پردازش‌شده توسط همیار';
+    if(action==='merge'){
+      const out=await PDFDocument.create();let count=0;
+      for(const f of payload.files||[]){const bytes=await load(f);const doc=await PDFDocument.load(bytes,{ignoreEncryption:false});count+=doc.getPageCount();if(count>Number(env.MAX_PDF_PAGES||300))throw Error('تعداد صفحات مجموع فایل‌ها از سقف مجاز بیشتر است.');const pages=await out.copyPages(doc,doc.getPageIndices());for(const page of pages)out.addPage(page)}
+      output=await out.save();filename='hamyar-merged.pdf';
+    }else if(action==='split'){
+      const bytes=await load({file_id:payload.file_id});const src=await PDFDocument.load(bytes);const total=src.getPageCount(),a=Number(payload.start_page),b=Number(payload.end_page);
+      if(!Number.isInteger(a)||!Number.isInteger(b)||a<1||b<a||b>total)throw Error(`بازه نامعتبر است؛ فایل ${total} صفحه دارد.`);
+      if(b-a+1>Number(env.MAX_PDF_PAGES||300))throw Error('تعداد صفحات انتخاب‌شده از سقف مجاز بیشتر است.');
+      const out=await PDFDocument.create();const pages=await out.copyPages(src,Array.from({length:b-a+1},(_,i)=>a-1+i));for(const page of pages)out.addPage(page);output=await out.save();filename=`hamyar-pages-${a}-${b}.pdf`;
+    }else if(action==='img2pdf'){
+      const out=await PDFDocument.create();let count=0;
+      for(const f of payload.files||[]){const bytes=await load(f);let img;try{img=await out.embedJpg(bytes)}catch{try{img=await out.embedPng(bytes)}catch{throw Error('فرمت تصویر پشتیبانی نمی‌شود؛ عکس را با فرمت JPG یا PNG ارسال کنید.')}}
+        const page=out.addPage([img.width,img.height]);page.drawImage(img,{x:0,y:0,width:img.width,height:img.height});count++;if(count>Number(env.MAX_PDF_PAGES||300))throw Error('تعداد تصاویر بیش از سقف مجاز است.')}
+      if(!count)throw Error('هیچ تصویری دریافت نشد.');output=await out.save();filename='hamyar-images.pdf';
+    }else if(action==='pdf2img'){
+      if(!env.CONVERTAPI_SECRET)throw Error('برای تبدیل PDF به عکس، کلید ConvertAPI لازم است. مدیر باید CONVERTAPI_SECRET را ثبت کند.');
+      const bytes=await load({file_id:payload.file_id});const form=new FormData();form.set('File',new Blob([bytes],{type:'application/pdf'}),'input.pdf');
+      const r=await fetch('https://v2.convertapi.com/convert/pdf/to/jpg?Secret='+encodeURIComponent(env.CONVERTAPI_SECRET),{method:'POST',body:form,signal:AbortSignal.timeout(60000)});const j=await r.json();if(!r.ok||!j.Files?.length)throw Error(j.Message||'تبدیل PDF به تصویر ناموفق بود');
+      const zip=new JSZip();for(let i=0;i<j.Files.length;i++){const fr=await fetch(j.Files[i].Url,{signal:AbortSignal.timeout(30000)});if(!fr.ok)throw Error('دریافت تصویر تبدیل‌شده ناموفق بود');zip.file(j.Files[i].FileName||`page-${i+1}.jpg`,await fr.arrayBuffer())}
+      output=await zip.generateAsync({type:'uint8array',compression:'DEFLATE'});filename='hamyar-pdf-images.zip';caption='🖼 تصاویر صفحات PDF در فایل ZIP';
+    }else throw Error('عملیات ناشناخته است.');
+    await sendBinaryDocument(env,cid,output,filename,caption);await log(env,cid,'file_processed',action);await clearState(env,cid);
+  }catch(e){await log(env,cid,'processor_error',String(e),'error');await send(env,cid,'⚠️ پردازش فایل انجام نشد: '+String(e).slice(0,250));await clearState(env,cid)}
+}
+async function handleMessage(env,m){let cid=m.chat?.id;if(!cid)return;let txt=(m.text||'').trim();log(env,cid,'message',txt.slice(0,300));let stP=getState(env,cid);let u=await user(env,cid);if(!u){await env.DB.prepare('INSERT INTO users(chat_id,first_name,username,created_at,last_seen) VALUES(?,?,?,?,?)').bind(String(cid),m.from?.first_name||'',m.from?.username||'',now(),now()).run();u=await user(env,cid)}else bg(env,env.DB.prepare('UPDATE users SET first_name=?,username=?,last_seen=? WHERE chat_id=?').bind(m.from?.first_name||u.first_name,m.from?.username||u.username,now(),String(cid)).run());if(u?.is_blocked)return send(env,cid,'⛔ دسترسی حساب شما محدود شده است.');if(txt.startsWith('/start')){let ref=txt.split('ref_')[1]?.trim();if(ref){let inviter=await env.DB.prepare('SELECT chat_id FROM users WHERE referral_code=? OR chat_id=? LIMIT 1').bind(ref,ref).first();const inviterId=String(inviter?.chat_id||'');if(inviterId&&inviterId!==String(cid)){await env.DB.prepare('INSERT OR IGNORE INTO referrals(inviter_id,invitee_id,created_at) VALUES(?,?,?)').bind(inviterId,String(cid),now()).run();await env.DB.prepare('UPDATE users SET referrer_id=? WHERE chat_id=? AND referrer_id IS NULL').bind(inviterId,String(cid)).run()}}return authenticated(u)?menu(env,cid):start(env,cid)}if(txt==='/admin'&&await isAdmin(env,cid))return adminMenu(env,cid);if(txt==='🏠 منوی اصلی'||txt==='/menu'){await clearState(env,cid);return menu(env,cid);}let st=await stP,p=st.payload;if(!authenticated(u)&&!st.action)return start(env,cid);
+if(st.action==='withdraw_card'&&txt){
+  const card=txt.replace(/[\s-]/g,'');
+  if(!/^\d{16}$/.test(card))return send(env,cid,'شماره کارت باید ۱۶ رقم باشد. دوباره ارسال کنید:');
+  const amount=Number(p.amount||0),min=Number(env.MIN_WITHDRAW||100000);
+  if(amount<min)return send(env,cid,'مبلغ اعتبار به حداقل تسویه نمی‌رسد.');
+  const current=await env.DB.prepare('SELECT referral_credit FROM users WHERE chat_id=?').bind(String(cid)).first();
+  if(Number(current?.referral_credit||0)<amount)return send(env,cid,'اعتبار شما تغییر کرده است؛ دوباره بخش درآمدزایی را بررسی کنید.');
+  const requestRef=crypto.randomUUID();
+  const results=await env.DB.batch([
+    env.DB.prepare("INSERT INTO withdrawals(chat_id,amount,card_number,status,created_at,request_ref) SELECT ?,?,?,'pending',?,? WHERE (SELECT referral_credit FROM users WHERE chat_id=?)>=?").bind(String(cid),amount,card.slice(-4),now(),requestRef,String(cid),amount),
+    env.DB.prepare("UPDATE users SET referral_credit=referral_credit-? WHERE chat_id=? AND referral_credit>=? AND EXISTS(SELECT 1 FROM withdrawals WHERE request_ref=? AND status='pending')").bind(amount,String(cid),amount,requestRef)
+  ]);
+  if(!(results?.[0]?.meta?.changes>0&&results?.[1]?.meta?.changes>0))return send(env,cid,'ثبت درخواست تسویه انجام نشد؛ دوباره تلاش کنید.');
+  const withdrawal=await env.DB.prepare('SELECT id FROM withdrawals WHERE request_ref=?').bind(requestRef).first();
+  const adminId=env.ADMIN_ID;if(adminId)await inline(env,adminId,`درخواست تسویه جدید\nکاربر: ${cid}\nمبلغ: ${amount.toLocaleString('fa-IR')} تومان\nشماره کارت: ${card}`,[[btn('تأیید تسویه','a:withdrawok:'+withdrawal.id),btn('رد تسویه','a:withdrawno:'+withdrawal.id)]]);
+  await clearState(env,cid);return send(env,cid,'درخواست تسویه شما برای بررسی مدیر ارسال شد.');
+}
+if(st.action==='receipt_wait'&&(m.photo?.length||m.document)){if(m.document&&!/^(application\/pdf|image\/(jpeg|png))$/i.test(m.document.mime_type||''))return send(env,cid,'لطفاً تصویر فیش یا PDF ارسال کنید.');let file=m.photo?.at(-1)?.file_id||m.document?.file_id,type=m.document?'document':'photo';let ins=await env.DB.prepare('INSERT INTO payments(chat_id,amount,receipt_file_id,status,created_at,receipt_type) VALUES(?,?,?,\'pending\',?,?)').bind(String(cid),Number(env.SUBSCRIPTION_PRICE||99000),file,now(),type).run();let payAdmin=await paymentReviewerId(env);if(payAdmin){let q={id:ins.meta.last_row_id};await inline(env,payAdmin,`فیش جدید از ${u.first_name||cid} | ${Number(env.SUBSCRIPTION_PRICE||99000).toLocaleString('en-US')} تومان`,[[btn('تأیید','a:payok:'+q.id),btn('رد','a:payno:'+q.id)],[btn('📥 فیش‌های در انتظار','a:payments')]]);await api(env,type==='document'?'sendDocument':'sendPhoto',{chat_id:payAdmin,[type]:file})}await clearState(env,cid);return send(env,cid,'✅ فیش شما ثبت شد و پس از بررسی نتیجه اعلام می‌شود.')}
+if(st.action==='admin_subject'&&await isAdmin(env,cid)&&txt){const subject=txt.trim();if(subject.length>100)return send(env,cid,'نام دسته حداکثر ۱۰۰ نویسه باشد.');const duplicate=await env.DB.prepare('SELECT subject FROM notes WHERE kind=? AND grade=? AND field=? AND lower(trim(subject))=lower(?) LIMIT 1').bind(p.kind,p.grade,p.field||'',subject).first();if(duplicate){p.subject=duplicate.subject;return adminChapterChoices(env,cid,null,p)}p.subject=subject;await state(env,cid,'admin_chapter',p);return send(env,cid,'نام فصل یا بخش را ارسال کنید:')}
+if(st.action==='admin_chapter'&&await isAdmin(env,cid)&&txt){const chapter=txt.trim();if(chapter.length>120)return send(env,cid,'نام فصل حداکثر ۱۲۰ نویسه باشد.');const duplicate=await env.DB.prepare('SELECT chapter FROM notes WHERE kind=? AND grade=? AND field=? AND subject=? AND lower(trim(chapter))=lower(?) LIMIT 1').bind(p.kind,p.grade,p.field||'',p.subject,chapter).first();if(duplicate){p.chapter=duplicate.chapter;return beginAdminFiles(env,cid,p)}p.chapter=chapter;return beginAdminFiles(env,cid,p)}if(st.action==='admin_file'&&await isAdmin(env,cid)&&m.document){if((m.document.mime_type||'').toLowerCase()!=='application/pdf'&&!/\.pdf$/i.test(m.document.file_name||''))return send(env,cid,'فقط فایل PDF ارسال کنید.');if(Number(m.document.file_size||0)>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');p.file_id=m.document.file_id;p.suggested_title=(m.document.file_name||'فایل جدید').replace(/\.pdf$/i,'');await state(env,cid,'admin_title',p);return send(env,cid,'عنوان فایل را ارسال کنید: '+p.suggested_title)}if(st.action==='admin_title'&&await isAdmin(env,cid)&&txt){if(txt.length>180)return send(env,cid,'عنوان فایل حداکثر ۱۸۰ نویسه باشد.');await env.DB.prepare('INSERT INTO notes(title,kind,grade,field,file_id,file_type,uploaded_by,created_at,subject,chapter) VALUES(?,?,?,?,?,?,?,?,?,?)').bind(txt,p.kind,p.grade,p.field||'',p.file_id,'document',String(cid),now(),p.subject||'',p.chapter||'').run();await state(env,cid,'admin_file',p);return inline(env,cid,'✅ فایل ثبت شد. PDF بعدی را ارسال کنید یا افزودن را تمام کنید.',[[btn('✅ پایان افزودن فایل‌ها','a:adddone')],[btn('↩️ افزودن به دسته دیگر','a:add:'+p.kind)]])}
+if(st.action==='admin_pay_id_wait'&&await isAdmin(env,cid)&&/^\d{1,20}$/.test(txt)){await env.DB.prepare('INSERT INTO bot_settings(key,value) VALUES(\'admin_pay_id\',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(txt).run();await clearState(env,cid);return send(env,cid,'مدیر بررسی فیش ذخیره شد.')}
+if(['merge','img2pdf'].includes(st.action)&&(m.photo?.length||m.document)){
+  if(!(await active(env,cid)))return requireSub(env,cid);
+  const isPhoto=!!m.photo?.length;
+  if(st.action==='merge'&&(isPhoto||((m.document?.mime_type||'').toLowerCase()!=='application/pdf'&&!/\.pdf$/i.test(m.document?.file_name||''))))return send(env,cid,'برای ادغام، فقط فایل PDF ارسال کنید.');
+  if(st.action==='img2pdf'&&(!isPhoto&&!/^image\/(jpeg|png)$/i.test(m.document?.mime_type||'')))return send(env,cid,'برای تبدیل عکس به PDF، فقط تصویر JPG یا PNG ارسال کنید.');
+  const file=isPhoto?m.photo.at(-1).file_id:m.document.file_id;
+  const fileSize=isPhoto?Number(m.photo.at(-1).file_size||0):Number(m.document.file_size||0);
+  if(fileSize>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');
+  p.files=p.files||[];p.files.push({file_id:file,type:isPhoto?'photo':'document'});await state(env,cid,st.action,p);
+  return send(env,cid,`📥 فایل ${p.files.length} دریافت شد. پس از پایان، دکمه اتمام و پردازش را بزنید.`);
+}
+if(st.action==='split_wait'&&m.document){
+  if((m.document.mime_type||'').toLowerCase()!=='application/pdf'&&!/\.pdf$/i.test(m.document.file_name||''))return send(env,cid,'برای تقطیع، فقط فایل PDF ارسال کنید.');
+  if(Number(m.document.file_size||0)>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');
+  await state(env,cid,'split_range',{file_id:m.document.file_id});return send(env,cid,'بازه صفحات را به شکل «از-تا» ارسال کنید؛ مثال: 2-5')
+}if(st.action==='split_range'&&/^\s*\d+\s*[-–]\s*\d+\s*$/.test(txt)){let [a,b]=txt.split(/[-–]/).map(Number);return runProcessor(env,cid,'split',{file_id:p.file_id,start_page:a,end_page:b})}if(st.action==='pdf2img_wait'&&m.document){
+  if((m.document.mime_type||'').toLowerCase()!=='application/pdf'&&!/\.pdf$/i.test(m.document.file_name||''))return send(env,cid,'برای تبدیل PDF به تصویر، فقط فایل PDF ارسال کنید.');
+  if(Number(m.document.file_size||0)>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');
+  return runProcessor(env,cid,'pdf2img',{file_id:m.document.file_id});
+}if(st.action==='translate_wait'&&txt){if(!(await active(env,cid)))return requireSub(env,cid);await clearState(env,cid);return translateAndSend(env,cid,txt)}if(txt)return send(env,cid,'برای استفاده از همیار، از دکمه‌های منو استفاده کنید.');if(m.document||m.photo)return send(env,cid,'ابتدا ابزار مربوط را از منو انتخاب کنید.')}
+async function stats(env){let q=async sql=>(await env.DB.prepare(sql).first())?.n||0;return {users:await q('SELECT COUNT(*) n FROM users'),new_today:await env.DB.prepare("SELECT COUNT(*) n FROM users WHERE date(created_at,'+3 hours','+30 minutes')=?").bind(faDate(new Date())).first().then(x=>x?.n||0),active_subscriptions:await q("SELECT COUNT(*) n FROM subscriptions WHERE is_active=1 AND julianday(expires_at)>julianday('now')"),inactive_subscriptions:await q("SELECT COUNT(*) n FROM users u LEFT JOIN subscriptions s USING(chat_id) WHERE s.chat_id IS NULL OR s.is_active=0 OR julianday(s.expires_at)<=julianday('now')"),pending_payments:await q("SELECT COUNT(*) n FROM payments WHERE status='pending'"),notes:await q('SELECT COUNT(*) n FROM notes'),activities:await q('SELECT COUNT(*) n FROM activity_log')}}
+
+function normalizeQuestionHeader(value){
+  return String(value??'').trim().toLowerCase().replace(/[يى]/g,'ی').replace(/ك/g,'ک').replace(/[\s‌_\-]+/g,'').replace(/[()（）]/g,'');
+}
+const QUESTION_HEADERS={
+  grade:['پایه','پايه','grade'],subject:['درس','موضوع','subject'],chapter:['فصل','chapter'],section:['بخش','مبحث','section'],
+  difficulty:['سطحدشواری','دشواری','difficulty'],question:['سؤال','سوال','متن سؤال','متن سوال','question'],
+  option1:['گزینه۱','گزینه1','گزينه۱','گزينه1','option1'],option2:['گزینه۲','گزینه2','گزينه۲','گزينه2','option2'],
+  option3:['گزینه۳','گزینه3','گزينه۳','گزينه3','option3'],option4:['گزینه۴','گزینه4','گزينه۴','گزينه4','option4'],
+  correct_option:['گزینهصحیح','گزینهدرست','پاسخصحیح','گزینهصحیح(شماره)','correctoption','answer'],
+  explanation:['توضیحصاسخ','توضیحپاسخ','پاسختشریحی','explanation']
+};
+function questionColumnMap(headers){
+  const normalized=headers.map(normalizeQuestionHeader),map={};
+  for(const [key,aliases] of Object.entries(QUESTION_HEADERS)){
+    const choices=aliases.map(normalizeQuestionHeader);map[key]=normalized.findIndex(x=>choices.includes(x));
+  }
+  return map;
+}
+function cleanQuestionCell(v){return String(v??'').replace(/\u00a0/g,' ').trim();}
+async function importQuestionFile(req,env){
+  let form;try{form=await req.formData()}catch{return json({error:'فرم بارگذاری فایل قابل خواندن نیست.'},400)}
+  const file=form.get('file');if(!file||typeof file.arrayBuffer!=='function')return json({error:'فایل Excel یا CSV انتخاب نشده است.'},400);
+  const name=String(file.name||'').toLowerCase();if(!/\.(xlsx|xls|csv)$/.test(name))return json({error:'فقط فایل‌های XLSX، XLS یا CSV پذیرفته می‌شوند.'},400);
+  if(file.size>5*1024*1024)return json({error:'حجم فایل نباید بیشتر از ۵ مگابایت باشد.'},413);
+  let workbook;try{workbook=XLSX.read(await file.arrayBuffer(),{type:'array',cellDates:false});}catch(e){return json({error:'ساختار فایل قابل خواندن نیست: '+String(e.message||e).slice(0,160)},400)}
+  const first=workbook.SheetNames?.[0],sheet=first&&workbook.Sheets[first];if(!sheet)return json({error:'برگه‌ای در فایل پیدا نشد.'},400);
+  const rows=XLSX.utils.sheet_to_json(sheet,{header:1,defval:'',raw:false,blankrows:false});if(rows.length<2)return json({error:'فایل فقط سرستون دارد و هیچ سؤالی در آن نیست.'},400);
+  const map=questionColumnMap(rows[0]);const required=['grade','subject','chapter','section','difficulty','question','option1','option2','option3','option4','correct_option'];
+  const missing=required.filter(k=>map[k]<0);if(missing.length)return json({error:'ستون‌های الزامی پیدا نشد: '+missing.map(k=>({grade:'پایه',subject:'درس',chapter:'فصل',section:'بخش',difficulty:'سطح دشواری',question:'سؤال',option1:'گزینه ۱',option2:'گزینه ۲',option3:'گزینه ۳',option4:'گزینه ۴',correct_option:'گزینه صحیح'}[k])).join('، ')},400);
+  const out=[],errors=[];const difficultyMap={'آسان':'آسان','ساده':'آسان','easy':'آسان','متوسط':'متوسط','medium':'متوسط','معمولی':'متوسط','سخت':'سخت','دشوار':'سخت','hard':'سخت'};
+  const digitMap={'۰':'0','۱':'1','۲':'2','۳':'3','۴':'4','۵':'5','۶':'6','۷':'7','۸':'8','۹':'9','٠':'0','١':'1','٢':'2','٣':'3','٤':'4','٥':'5','٦':'6','٧':'7','٨':'8','٩':'9'};
+  for(let i=1;i<rows.length;i++){
+    const row=rows[i]||[];if(!row.some(v=>cleanQuestionCell(v)))continue;
+    const get=k=>map[k]>=0?cleanQuestionCell(row[map[k]]):'';
+    const d=difficultyMap[get('difficulty').toLowerCase()];const correct=Number(get('correct_option').replace(/[۰-۹٠-٩]/g,x=>digitMap[x]));
+    const item={grade:get('grade'),subject:get('subject'),chapter:get('chapter'),section:get('section'),difficulty:d,question:get('question'),option1:get('option1'),option2:get('option2'),option3:get('option3'),option4:get('option4'),correct_option:correct,explanation:get('explanation')};
+    const bad=[];for(const k of required){if(!String(item[k]??'').trim())bad.push(({grade:'پایه',subject:'درس',chapter:'فصل',section:'بخش',difficulty:'سطح دشواری',question:'سؤال',option1:'گزینه ۱',option2:'گزینه ۲',option3:'گزینه ۳',option4:'گزینه ۴',correct_option:'گزینه صحیح'})[k]);}
+    if(!d)bad.push('سطح دشواری (آسان/متوسط/سخت)');if(!Number.isInteger(correct)||correct<1||correct>4)bad.push('گزینه صحیح باید عدد ۱ تا ۴ باشد');
+    if(item.grade.length>30||item.subject.length>100||item.chapter.length>120||item.section.length>120||item.question.length>10000||item.explanation.length>10000||[item.option1,item.option2,item.option3,item.option4].some(x=>x.length>3000))bad.push('طول یکی از فیلدها بیش از حد مجاز است');
+    if(bad.length){errors.push({row:i+1,errors:[...new Set(bad)]});continue;}out.push(item);
+    if(out.length>5000)return json({error:'حداکثر ۵۰۰۰ سؤال در هر بار بارگذاری مجاز است.'},413);
+  }
+  if(errors.length)return json({error:`فایل ${errors.length} ردیف نامعتبر دارد؛ هیچ سؤالی ثبت نشد.`,invalid_rows:errors.slice(0,40),invalid_count:errors.length},422);
+  if(!out.length)return json({error:'هیچ ردیف سؤال معتبری در فایل پیدا نشد.'},400);
+  const created=now();
+  try{for(let i=0;i<out.length;i+=50){const batch=out.slice(i,i+50).map(x=>env.DB.prepare('INSERT INTO quiz_questions(grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(x.grade,x.subject,x.chapter,x.section,x.difficulty,x.question,x.option1,x.option2,x.option3,x.option4,x.correct_option,x.explanation,created));await env.DB.batch(batch);}}
+  catch(e){return json({error:'ذخیره سؤال‌ها در دیتابیس ناموفق بود: '+String(e.message||e).slice(0,180)},500)}
+  await log(env,null,'question_bank_import',`file=${String(file.name||'')}; rows=${out.length}`);
+  return json({ok:true,inserted:out.length});
+}
+function escapeHtml(value){return String(value??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));}
+function buildOfflineExamHtml(questions,meta){
+ const data=JSON.stringify({questions,meta}).replace(/</g,'\\u003c');
+ return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light"><title>آزمون همیار بات</title><style>
+:root{font-family:Tahoma,Arial,sans-serif;color:#18212f;background:#f3f6fb}*{box-sizing:border-box}body{margin:0;padding:clamp(8px,2vw,20px);background:#f3f6fb}.wrap{max-width:980px;margin:auto}.top,.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:clamp(12px,2vw,18px);margin-bottom:13px;box-shadow:0 2px 8px #0f172a08}.top{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}.muted{color:#64748b;font-size:13px;line-height:1.8}.timer{font-weight:bold;color:#b42318;font-size:clamp(18px,4vw,23px);direction:ltr}.watermark{position:fixed;z-index:5;top:7px;left:7px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:6px 9px;font-size:10px;color:#334155;opacity:.92;pointer-events:none;direction:ltr}.brand{font-weight:bold;color:#1769aa}.progress{height:8px;background:#e8eef5;border-radius:8px;overflow:hidden;margin-top:10px}.bar{height:100%;background:#1769aa;width:0}.qtitle{font-weight:bold;line-height:2;white-space:pre-wrap}.opts{display:grid;gap:9px;margin-top:15px}.opt{display:flex;gap:10px;align-items:flex-start;padding:12px;border:1px solid #dbe3ed;border-radius:10px;cursor:pointer;line-height:1.9;min-width:0}.opt.selected{border-color:#1769aa;background:#eef6ff}.opt input{margin-top:7px;flex:0 0 auto}.actions,.nav{display:flex;gap:8px;flex-wrap:wrap;margin-top:15px}button{border:0;border-radius:9px;padding:11px 15px;background:#1769aa;color:white;cursor:pointer;font:inherit;min-height:42px}button.secondary{background:#e5eef8;color:#234}button:disabled{opacity:.45;cursor:not-allowed}.nav button{min-width:40px;padding:8px}.nav .done{background:#13845b}.nav .current{outline:3px solid #93c5fd}.result{font-size:clamp(17px,3vw,21px);font-weight:bold;line-height:2}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:14px 0}.stat{padding:10px;border-radius:10px;background:#f8fafc;text-align:center;border:1px solid #e2e8f0}.stat b{display:block;font-size:20px}.review-item{border:1px solid #e2e8f0;border-right:6px solid #94a3b8;border-radius:12px;padding:13px;margin:10px 0;background:#fff;break-inside:avoid}.review-item.correct{border-right-color:#16a34a;background:#f0fdf4}.review-item.wrong{border-right-color:#dc2626;background:#fef2f2}.review-item.unanswered{border-right-color:#94a3b8;background:#f1f5f9}.level{display:inline-block;font-size:12px;padding:3px 8px;border-radius:20px;background:#e2e8f0;color:#334155;margin:0 4px}.explain{background:#f8fafc;border-right:3px solid #13845b;padding:10px;margin-top:9px;white-space:pre-wrap;line-height:1.9;overflow-wrap:anywhere}.hidden{display:none}.qtext{overflow-wrap:anywhere;white-space:pre-wrap;line-height:2}.math{direction:ltr;unicode-bidi:isolate;display:inline-block;max-width:100%;vertical-align:middle;overflow-x:auto}.math blockquote{margin:0}math{font-size:1.12em}.footer{position:relative;text-align:center;padding:20px 8px 36px}.footer .chatid{position:absolute;left:8px;bottom:6px;font-size:10px;direction:ltr;color:#64748b}.summaryline{line-height:2}.print-only{display:none}
+@media(max-width:600px){body{padding:7px}.top,.card{border-radius:11px;padding:12px}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.actions button{flex:1 1 42%;padding:10px 8px}.nav button{min-width:36px}.watermark{top:4px;left:4px;font-size:9px;padding:4px 6px}.muted{font-size:12px}}
+@media print{@page{size:A4;margin:12mm}body{padding:0;background:#fff;color:#000}.wrap{max-width:none}.top,.card{box-shadow:none;border-color:#bbb;break-inside:avoid}.watermark{position:fixed;top:0;left:0;border:1px solid #777;opacity:1}.actions,.nav,#exam{display:none!important}#result{display:block!important}.review-item{break-inside:avoid}.footer{padding-bottom:20px}.print-only{display:block}button{display:none!important}}
+</style></head><body><div class="watermark">@hamyarr_bot · ID: ${escapeHtml(meta.chat_id||'نامشخص')}</div><main class="wrap"><header class="top"><div><div class="brand">همیار بات | @hamyarr_bot</div><h2 style="margin:5px 0 6px">آزمون اختصاصی شما</h2><div class="muted" id="meta"></div><div class="muted">شناسه دانش‌آموز: <b>${escapeHtml(meta.chat_id||'نامشخص')}</b></div></div><div><div class="muted">زمان باقی‌مانده</div><div class="timer" id="timer">--:--</div></div></header>
+<section class="top"><div style="flex:1"><div id="progressText" class="muted"></div><div class="progress"><div class="bar" id="bar"></div></div></div><div class="muted" id="answered"></div></section><section class="card" id="exam"><div class="muted" id="number"></div><p class="qtitle qtext" id="question"></p><div class="opts" id="options"></div><div class="actions"><button class="secondary" id="prev">قبلی</button><button id="next">بعدی</button><button class="secondary" id="submit">پایان آزمون و مشاهده نتیجه</button></div></section><section class="card"><strong>رفتن به سؤال</strong><div class="nav" id="nav"></div></section><section class="card hidden" id="result"><div class="result" id="score"></div><div class="stats" id="stats"></div><p class="summaryline" id="typeSummary"></p><p class="muted">پاسخ‌نامه: سبز = درست، قرمز = اشتباه، خاکستری = بدون پاسخ</p><div id="review"></div><div class="actions"><button onclick="window.print()">🖨 چاپ نتیجه</button></div></section><footer class="muted footer"><div class="brand">همیار بات | @hamyarr_bot</div>این آزمون توسط دستیار هوشمند دانش‌آموز ایرانی ساخته شده است.<span class="chatid">Chat ID: ${escapeHtml(meta.chat_id||'نامشخص')}</span></footer></main>
+<script>const DATA=${data};let index=0,answers={},finished=false;const $=id=>document.getElementById(id);$('meta').textContent=[DATA.meta.grade,DATA.meta.subject,DATA.meta.chapter||'همه فصل‌ها',DATA.meta.section||'همه بخش‌ها',DATA.meta.difficulty||'همه سطح‌ها'].filter(Boolean).join(' | ')+' — '+DATA.questions.length+' سؤال';
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function texMath(src){let x=esc(src.trim());const slash=String.fromCharCode(92);[['times','×'],['cdot','·'],['div','÷'],['pm','±'],['leq','≤'],['le','≤'],['geq','≥'],['ge','≥'],['neq','≠'],['pi','π'],['theta','θ'],['alpha','α'],['beta','β']].forEach(([a,b])=>{x=x.split(slash+a).join(b)});x=x.replace(new RegExp(slash+'sqrt\\{([^{}]*)\\}','g'),'√($1)').replace(new RegExp(slash+'frac\\{([^{}]*)\\}\\{([^{}]*)\\}','g'),'($1)/($2)').replace(/\^\{([^{}]*)\}/g,'<sup>$1</sup>').replace(/_\{([^{}]*)\}/g,'<sub>$1</sub>').replace(/\\^([A-Za-z0-9])/g,'<sup>$1</sup>').replace(/_([A-Za-z0-9])/g,'<sub>$1</sub>');return '<span class="math" dir="ltr">'+x+'</span>'}
+function rich(el,text){const slash=String.fromCharCode(92);const raw=String(text??'').replaceAll(slash+'(','$').replaceAll(slash+')','$').replaceAll(slash+'[','$$').replaceAll(slash+']','$$');const re=/\\$\\$([\\s\\S]+?)\\$\\$|\\$([^$\\n]+)\\$/g;let last=0,m,out='';while((m=re.exec(raw))){out+=esc(raw.slice(last,m.index)).split(String.fromCharCode(10)).join('<br>');out+=texMath(m[1]||m[2]);last=re.lastIndex}out+=esc(raw.slice(last)).split(String.fromCharCode(10)).join('<br>');el.innerHTML=out}
+function render(){const q=DATA.questions[index];$('number').textContent='سؤال '+(index+1)+' از '+DATA.questions.length;rich($('question'),q.question);$('options').innerHTML='';for(let n=1;n<=4;n++){const label=document.createElement('label');label.className='opt'+(answers[q.id]===n?' selected':'');const radio=document.createElement('input');radio.type='radio';radio.name='answer';radio.checked=answers[q.id]===n;radio.disabled=finished;radio.onchange=()=>{answers[q.id]=n;render()};const span=document.createElement('span');rich(span,q['option'+n]);label.append(radio,span);$('options').append(label)}$('prev').disabled=index===0||finished;$('next').disabled=index===DATA.questions.length-1||finished;$('submit').classList.toggle('hidden',finished);$('bar').style.width=((index+1)/DATA.questions.length*100)+'%';$('answered').textContent='پاسخ‌داده‌شده: '+Object.keys(answers).length+' / '+DATA.questions.length;$('nav').innerHTML='';DATA.questions.forEach((x,i)=>{const b=document.createElement('button');b.textContent=i+1;b.className=(answers[x.id]?'done ':'')+(i===index?'current':'');b.disabled=finished;b.onclick=()=>{index=i;render()};$('nav').append(b)})}
+$('prev').onclick=()=>{if(index>0){index--;render()}};$('next').onclick=()=>{if(index<DATA.questions.length-1){index++;render()}};function finish(auto=false){if(finished)return;if(!auto&&!confirm('آزمون پایان یابد و نتیجه نمایش داده شود؟'))return;finished=true;clearInterval(clock);let correct=0,wrong=0,unanswered=0;const levels={'آسان':0,'متوسط':0,'سخت':0};DATA.questions.forEach(q=>{if(levels[q.difficulty]!==undefined)levels[q.difficulty]++;if(!answers[q.id])unanswered++;else if(answers[q.id]===Number(q.correct_option))correct++;else wrong++});const pct=Math.round(correct/DATA.questions.length*100);$('exam').classList.add('hidden');$('result').classList.remove('hidden');$('score').textContent='درصد کسب‌شده: '+pct+'٪';$('stats').innerHTML=[['کل سؤال‌ها',DATA.questions.length],['درست',correct],['اشتباه',wrong],['بدون پاسخ',unanswered]].map(([a,b])=>'<div class="stat"><span class="muted">'+a+'</span><b>'+b+'</b></div>').join('');$('typeSummary').textContent='توزیع سطح سؤالات: آسان '+levels['آسان']+' · متوسط '+levels['متوسط']+' · سخت '+levels['سخت'];$('review').innerHTML='';DATA.questions.forEach((q,i)=>{const status=!answers[q.id]?'unanswered':answers[q.id]===Number(q.correct_option)?'correct':'wrong';const box=document.createElement('div');box.className='review-item '+status;const title=document.createElement('div');title.className='qtitle';rich(title,'سؤال '+(i+1)+' — '+q.question);const level=document.createElement('span');level.className='level';level.textContent='سطح: '+(q.difficulty||'نامشخص');const ans=document.createElement('p');ans.textContent='وضعیت: '+(status==='correct'?'پاسخ درست':status==='wrong'?'پاسخ اشتباه':'بدون پاسخ')+' | پاسخ شما: '+(answers[q.id]?'گزینه '+answers[q.id]:'—')+' | پاسخ صحیح: گزینه '+q.correct_option;const exp=document.createElement('div');exp.className='explain';rich(exp,q.explanation||'توضیحی برای این سؤال ثبت نشده است.');box.append(title,level,ans,exp);$('review').append(box)});$('timer').textContent='پایان';$('nav').innerHTML=''}$('submit').onclick=()=>finish(false);let seconds=${Number(meta.duration_minutes)||30}*60;function tick(){if(finished)return;let m=Math.floor(seconds/60),s=seconds%60;$('timer').textContent=String(m).padStart(2,'0')+':'+String(s).padStart(2,'0');if(seconds<=0){finish(true);return}seconds--}const clock=setInterval(tick,1000);tick();render();</script></body></html>`;
+}
+
+async function adminApi(req,env,url){
+  if(!env.ADMIN_DASHBOARD_KEY||req.headers.get('X-Admin-Key')!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
+  const path=url.pathname.split('/').pop(),q='%'+(url.searchParams.get('q')||'').slice(0,80)+'%';
+  if(path==='question-bank-template'&&req.method==='GET')return new Response(null,{status:302,headers:{location:'/question-bank-template.xlsx'}});
+  if(path==='questions-import'&&req.method==='POST')return importQuestionFile(req,env);
+  if(path==='questions'&&req.method==='GET'){
+    const r=await env.DB.prepare("SELECT id,grade,subject,chapter,section,difficulty,question,correct_option,created_at FROM quiz_questions WHERE grade LIKE ? OR subject LIKE ? OR chapter LIKE ? OR section LIKE ? OR question LIKE ? ORDER BY id DESC LIMIT 200").bind(q,q,q,q,q).all();
+    const count=await env.DB.prepare('SELECT COUNT(*) AS n FROM quiz_questions').first();return json({items:r.results,total:count?.n||0});
+  }
+  if(path==='question-filters'&&req.method==='GET'){
+    const fields=['grade','subject','chapter','section','difficulty'],filters={};
+    for(let i=0;i<fields.length;i++){const f=fields[i],clauses=[],values=[];for(const prior of fields.slice(0,i)){const v=String(url.searchParams.get(prior)||'').trim();if(v){clauses.push(`${prior}=?`);values.push(v)}}const sql=`SELECT DISTINCT ${f} AS value FROM quiz_questions ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY ${f}`;const rows=await env.DB.prepare(sql).bind(...values).all();filters[f]=(rows.results||[]).map(x=>x.value).filter(Boolean)}
+    return json({filters});
+  }
+  if(path==='exam-generate'&&req.method==='POST'){
+    let body;try{body=await req.json()}catch{return json({error:'درخواست نامعتبر است.'},400)}
+    const fields=['grade','subject','chapter','section','difficulty'],selected={};for(const f of fields)selected[f]=String(body[f]||'').trim();
+    if(!selected.grade||!selected.subject)return json({error:'انتخاب پایه و درس الزامی است.'},400);
+    const count=Number(body.count||10),duration=Number(body.duration_minutes||30);if(!Number.isInteger(count)||count<1||count>100)return json({error:'تعداد سؤال باید بین ۱ تا ۱۰۰ باشد.'},400);if(!Number.isInteger(duration)||duration<1||duration>300)return json({error:'زمان آزمون باید بین ۱ تا ۳۰۰ دقیقه باشد.'},400);
+    const clauses=[],values=[];for(const f of fields){if(selected[f]){clauses.push(`${f}=?`);values.push(selected[f])}}
+    const rows=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE ${clauses.join(' AND ')}`).bind(...values).all();const pool=rows.results||[];
+    if(pool.length<count)return json({error:`برای این محدوده فقط ${pool.length} سؤال موجود است؛ تعداد درخواستی ${count} سؤال است.`,available:pool.length},422);
+    for(let i=pool.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[pool[i],pool[j]]=[pool[j],pool[i]]}const chosen=pool.slice(0,count),meta={...selected,duration_minutes:duration};const document=buildOfflineExamHtml(chosen,meta);
+    await log(env,null,'offline_exam_generated',`grade=${selected.grade}; subject=${selected.subject}; count=${count}`);
+    return new Response(document,{headers:{'content-type':'text/html; charset=utf-8','content-disposition':`attachment; filename="hamyar-exam.html"`,'cache-control':'no-store','x-exam-question-count':String(count)}});
+  }
+  if(path==='questions'&&req.method==='DELETE'){
+    const id=Number(url.searchParams.get('id'));if(!Number.isSafeInteger(id)||id<=0)return json({error:'شناسه سؤال نامعتبر است.'},400);
+    const r=await env.DB.prepare('DELETE FROM quiz_questions WHERE id=?').bind(id).run();if(!(r.meta?.changes>0))return json({error:'سؤال پیدا نشد.'},404);
+    await log(env,null,'question_deleted',String(id));return json({ok:true});
+  }
+  if(path==='stats')return json(await stats(env));
+  if(path==='motivations'&&req.method==='GET'){
+    const r=await env.DB.prepare('SELECT id,text,display_order,created_at FROM motivations ORDER BY display_order,id').all();
+    return json({items:r.results});
+  }
+  if(path==='motivations'&&req.method==='POST'){
+    let body;try{body=await req.json()}catch{return json({error:'درخواست نامعتبر'},400)}
+    const action=String(body.action||''),id=Number(body.id||0),textValue=String(body.text||'').trim(),ord=Number(body.display_order??0);
+    if(!Number.isInteger(ord)||ord<0||ord>1000000)return json({error:'ترتیب پیام باید عدد صحیح بین صفر تا یک میلیون باشد.'},400);
+    if(action==='create'){
+      if(!textValue||textValue.length>1000)return json({error:'متن پیام باید بین ۱ تا ۱۰۰۰ نویسه باشد.'},400);
+      await env.DB.prepare('INSERT INTO motivations(text,created_at,display_order) VALUES(?,?,?)').bind(textValue,now(),ord).run();
+    }else if(action==='update'){
+      if(!Number.isSafeInteger(id)||id<=0||!textValue||textValue.length>1000)return json({error:'شناسه یا متن پیام معتبر نیست.'},400);
+      await env.DB.prepare('UPDATE motivations SET text=?,display_order=? WHERE id=?').bind(textValue,ord,id).run();
+    }else if(action==='delete'){
+      if(!Number.isSafeInteger(id)||id<=0)return json({error:'شناسه پیام معتبر نیست.'},400);
+      await env.DB.prepare('DELETE FROM motivations WHERE id=?').bind(id).run();
+    }else return json({error:'عملیات پیام انگیزشی نامعتبر است.'},400);
+    await log(env,null,'motivation_admin_change',action);
+    return json({ok:true});
+  }
+  if(path==='content-order'&&req.method==='POST'){
+    let body;try{body=await req.json()}catch{return json({error:'درخواست نامعتبر'},400)}
+    const scope=String(body.scope||'file'),id=Number(body.id||0),order=Number(body.display_order);
+    if(!Number.isFinite(order)||order<0||order>1000000)return json({error:'ترتیب باید عددی بین صفر تا یک میلیون باشد.'},400);
+    let r;
+    if(scope==='file'){
+      if(!Number.isSafeInteger(id)||id<=0)return json({error:'شناسه محتوا معتبر نیست.'},400);
+      r=await env.DB.prepare('UPDATE notes SET display_order=? WHERE id=?').bind(Math.floor(order),id).run();
+    }else if(scope==='subject'||scope==='chapter'){
+      const kind=String(body.kind||''),grade=String(body.grade||''),field=String(body.field||''),subject=String(body.subject||''),chapter=String(body.chapter||'');
+      if(!['note','sample'].includes(kind)||!GRADES.includes(grade)||!subject)return json({error:'مشخصات دسته محتوا ناقص است.'},400);
+      if(scope==='subject')r=await env.DB.prepare('UPDATE notes SET subject_order=? WHERE kind=? AND grade=? AND field=? AND subject=?').bind(Math.floor(order),kind,grade,field,subject).run();
+      else {if(!chapter)return json({error:'نام فصل مشخص نشده است.'},400);r=await env.DB.prepare('UPDATE notes SET chapter_order=? WHERE kind=? AND grade=? AND field=? AND subject=? AND chapter=?').bind(Math.floor(order),kind,grade,field,subject,chapter).run();}
+    }else return json({error:'نوع ترتیب نامعتبر است.'},400);
+    if(!(r.meta?.changes>0))return json({error:'محتوا پیدا نشد.'},404);
+    await log(env,null,'content_order_changed',`scope=${scope}; id=${id}; order=${Math.floor(order)}`);
+    return json({ok:true,updated:r.meta.changes});
+  }
+  if(path==='user-action'&&req.method==='POST'){
+    let body;try{body=await req.json()}catch{return json({error:'درخواست نامعتبر'},400)}
+    const id=String(body.chat_id||'');if(!id)return json({error:'شناسه کاربر الزامی است.'},400);
+    if(body.action==='delete'){await deleteUserData(env,id);return json({ok:true})}
+    if(body.action==='activate'){const days=Math.max(1,Math.min(3650,Number(body.days||30)));await activate(env,id,days);return json({ok:true})}
+    if(body.action==='cancel'){await env.DB.prepare('UPDATE subscriptions SET is_active=0,updated_at=? WHERE chat_id=?').bind(now(),id).run();return json({ok:true})}
+    return json({error:'عملیات نامعتبر'},400);
+  }
+  if(path==='payment-review'&&req.method==='POST'){
+    let body;try{body=await req.json()}catch{return json({error:'درخواست نامعتبر'},400)}
+    const id=Number(body.id),decision=body.decision;
+    if(!Number.isSafeInteger(id)||!['approve','reject'].includes(decision))return json({error:'اطلاعات بررسی نامعتبر است.'},400);
+    const p=await env.DB.prepare("SELECT * FROM payments WHERE id=? AND status='pending' AND COALESCE(gateway,'manual')<>'bale'").bind(id).first();
+    if(!p)return json({error:'پرداخت در انتظار بررسی پیدا نشد.'},404);
+    if(decision==='reject'){
+      const r=await env.DB.prepare("UPDATE payments SET status='rejected',reviewed_at=? WHERE id=? AND status='pending'").bind(now(),id).run();
+      if(!(r.meta?.changes>0))return json({error:'پرداخت هم‌زمان بررسی شده است.'},409);
+      await send(env,p.chat_id,'پرداخت شما تأیید نشد.');
+      return json({ok:true});
+    }
+    const days=Math.max(1,Math.min(3650,Number(env.SUBSCRIPTION_DAYS||30)));
+    const old=await env.DB.prepare('SELECT expires_at FROM subscriptions WHERE chat_id=? AND is_active=1').bind(String(p.chat_id)).first();
+    const base=old?.expires_at&&Date.parse(old.expires_at)>Date.now()?Date.parse(old.expires_at):Date.now();
+    const expiry=new Date(base+days*86400000).toISOString(),bonus=Number(env.REFERRAL_BONUS||50000);
+    const token=crypto.randomUUID();
+    const results=await env.DB.batch([
+      env.DB.prepare("UPDATE payments SET status='approved',reviewed_at=?,review_token=? WHERE id=? AND status='pending'").bind(now(),token,id),
+      env.DB.prepare("INSERT INTO subscriptions(chat_id,expires_at,is_active,reminded_3d,updated_at) SELECT ?,?,1,0,? WHERE EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?) ON CONFLICT(chat_id) DO UPDATE SET expires_at=excluded.expires_at,is_active=1,reminded_3d=0,updated_at=excluded.updated_at").bind(String(p.chat_id),expiry,now(),id,token),
+      env.DB.prepare("UPDATE users SET referral_credit=referral_credit+? WHERE chat_id=(SELECT inviter_id FROM referrals WHERE invitee_id=? AND purchased=0 AND credited=0) AND EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?)").bind(bonus,String(p.chat_id),id,token),
+      env.DB.prepare("UPDATE referrals SET purchased=1,credited=1 WHERE invitee_id=? AND purchased=0 AND EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?)").bind(String(p.chat_id),id,token)
+    ]);
+    if(!(results?.[0]?.meta?.changes>0))return json({error:'پرداخت هم‌زمان بررسی شده است.'},409);
+    await send(env,p.chat_id,'پرداخت شما تأیید شد و اشتراک فعال شد.');
+    await menu(env,p.chat_id);
+    return json({ok:true});
+  }
+  if(path==='receipt'&&req.method==='GET'){
+    const id=Number(url.searchParams.get('id'));
+    if(!Number.isSafeInteger(id)||id<=0)return json({error:'شناسه فیش نامعتبر است.'},400);
+    const p=await env.DB.prepare("SELECT receipt_file_id,receipt_type FROM payments WHERE id=? AND status='pending' AND COALESCE(gateway,'manual')<>'bale'").bind(id).first();
+    if(!p?.receipt_file_id)return json({error:'فیشی برای این پرداخت ثبت نشده است.'},404);
+    try{const bytes=await getSoroushFile(env,p.receipt_file_id);const type=p.receipt_type==='document'?'application/pdf':'image/jpeg';return new Response(bytes,{headers:{'content-type':type,'content-disposition':'inline','cache-control':'no-store'}})}catch(e){return json({error:'دریافت فیش از سروش ناموفق بود: '+String(e).slice(0,160)},502)}
+  }
+  if(path==='export-users'||path==='export-activity'||path==='export-payments'){
+    const rows=path==='export-users'
+      ?(await env.DB.prepare("SELECT u.chat_id,u.first_name,u.username,u.user_type,u.grade,u.field,u.referral_credit,u.created_at,u.last_seen,s.expires_at,s.is_active FROM users u LEFT JOIN subscriptions s USING(chat_id) ORDER BY u.created_at DESC").all()).results
+      :path==='export-payments'
+      ?(await env.DB.prepare("SELECT id,chat_id,amount,status,gateway,payment_ref,tracking_code,transaction_id,created_at,reviewed_at,bale_chat_id FROM payments ORDER BY id DESC").all()).results
+      :(await env.DB.prepare("SELECT id,created_at,chat_id,event,detail,severity FROM activity_log ORDER BY id DESC").all()).results;
+    const cols=path==='export-users'?['chat_id','first_name','username','user_type','grade','field','referral_credit','created_at','last_seen','expires_at','is_active']:path==='export-payments'?['id','chat_id','amount','status','gateway','payment_ref','tracking_code','transaction_id','created_at','reviewed_at','bale_chat_id']:['id','created_at','chat_id','event','detail','severity'];
+    const csv=[cols.join(','),...rows.map(r=>cols.map(k=>'"'+String(r[k]??'').replace(/"/g,'""')+'"').join(','))].join('\r\n');
+    return new Response('\ufeff'+csv,{headers:{'content-type':'text/csv; charset=utf-8','content-disposition':`attachment; filename="${path}.csv"`,'cache-control':'no-store'}});
+  }
+  let rows=[];
+  if(path==='activity'){
+    let r=await env.DB.prepare('SELECT created_at,chat_id,event,detail,severity FROM activity_log WHERE chat_id LIKE ? OR event LIKE ? OR detail LIKE ? ORDER BY id DESC LIMIT 200').bind(q,q,q).all();
+    rows=r.results.map(x=>[x.created_at,x.chat_id,x.event,x.detail,x.severity]);
+  }else if(path==='users'){
+    let r=await env.DB.prepare('SELECT u.chat_id,u.first_name,u.username,u.user_type,u.grade,u.field,s.expires_at,u.last_seen,COALESCE(u.referral_credit,0) referral_credit,s.is_active FROM users u LEFT JOIN subscriptions s USING(chat_id) WHERE u.chat_id LIKE ? OR u.first_name LIKE ? OR u.username LIKE ? ORDER BY u.created_at DESC LIMIT 200').bind(q,q,q).all();
+    rows=r.results.map(x=>[x.chat_id,x.first_name,x.username,x.user_type,x.grade,x.field,x.expires_at||'—',x.last_seen||'—',x.referral_credit,x.is_active? 'فعال':'غیرفعال']);
+  }else if(path==='payments'){
+    let r=await env.DB.prepare('SELECT id,chat_id,amount,status,created_at,gateway,payment_ref,tracking_code,transaction_id,bale_chat_id FROM payments WHERE chat_id LIKE ? OR status LIKE ? OR tracking_code LIKE ? OR transaction_id LIKE ? ORDER BY id DESC LIMIT 200').bind(q,q,q,q).all();
+    rows=r.results.map(x=>[x.id,x.chat_id,x.amount,x.status,x.created_at,x.gateway,x.payment_ref||'',x.tracking_code||'',x.transaction_id||'',x.bale_chat_id||'']);
+  }else if(path==='notes'){
+    let r=await env.DB.prepare('SELECT id,title,kind,grade,subject,chapter,created_at,display_order,subject_order,chapter_order FROM notes WHERE title LIKE ? OR subject LIKE ? OR chapter LIKE ? ORDER BY display_order,id DESC LIMIT 200').bind(q,q,q).all();
+    rows=r.results.map(x=>[x.id,x.title,x.kind,x.grade,x.subject,x.chapter,x.created_at,x.display_order,x.subject_order,x.chapter_order]);
+  }else return json({error:'مسیر نامعتبر'},404);
+  return json({items:rows});
+}
+
+const UPSERT_SETTING="INSERT INTO bot_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+const ALLOWED=['message','callback_query'];
+async function webhookOn(env){let r=await env.DB.prepare("SELECT value FROM bot_settings WHERE key='webhook_active'").first();return r?.value==='1'}
+// پردازش آپدیت‌ها: چت‌های مختلف موازی، پیام‌های هر چت به‌ترتیب
+async function processUpdates(env,list){
+  const groups=new Map();let failed=false;
+  for(const u of list){const m=u.callback_query?.message||u.message;const k=String(m?.chat?.id??'x');if(!groups.has(k))groups.set(k,[]);groups.get(k).push(u)}
+  await Promise.all([...groups.values()].map(async g=>{for(const u of g){try{if(u.callback_query)await handleCallback(env,u.callback_query);else if(u.message)await handleMessage(env,u.message)}catch(e){failed=true;await log(env,null,'update_exception',String(e),'error')}}}));
+  return !failed;
+}
+async function acquireLock(env,ttl){const t=Date.now();const r=await env.DB.prepare("INSERT INTO bot_settings(key,value) VALUES('poll_lock',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(bot_settings.value AS INTEGER)<?").bind(String(t+ttl),t).run();return (r.meta?.changes||0)>0}
+// حالت جایگزین (فقط وقتی webhook فعال نیست): polling سریع داخل همان اجرای cron
+async function poll(env){
+  if(!env.BOT_TOKEN||await webhookOn(env))return;
+  const win=Number(env.POLL_WINDOW_MS||55000),gap=Number(env.POLL_INTERVAL_MS||1500),budget=Number(env.SUBREQ_BUDGET||45);
+  if(!(await acquireLock(env,win+5000)))return;
+  const end=Date.now()+win;
+  try{
+    let off=await env.DB.prepare("SELECT value FROM bot_settings WHERE key='update_offset'").first(),offset=Number(off?.value||0);
+    while(Date.now()<end&&(env.__calls||0)<budget-15){
+      const r=await api(env,'getUpdates',{offset,timeout:0,limit:100,allowed_updates:ALLOWED});
+      if(!r.ok)break;
+      const list=r.result||[];
+      if(list.length){
+        for(const u of list)await enqueueWebhookUpdate(env,u);
+        await drainPendingChats(env);
+        for(const u of list)offset=Math.max(offset,Number(u.update_id)+1);
+        await env.DB.prepare(UPSERT_SETTING).bind('update_offset',String(offset)).run();
+      }else await sleep(gap);
+    }
+  }finally{await env.DB.prepare("UPDATE bot_settings SET value='0' WHERE key='poll_lock'").run()}
+}
+// یادآوری انقضا + پیام انگیزشی صبحگاهی؛ بین ۸ تا ۱۰ صبح تهران، دسته‌ای در هر دقیقه (برای رعایت سقف subrequest)
+async function tick(env){
+  const hh=new Intl.DateTimeFormat('en-GB',{timeZone:TEHRAN,hour:'2-digit',hour12:false}).format(new Date());
+  if(hh!=='08'&&hh!=='09')return;
+  const budget=Number(env.SUBREQ_BUDGET||45);
+  let room=()=>Math.max(0,budget-(env.__calls||0)-1);
+  const today=faDate(new Date());
+  if(room()>0){
+    const target=faDate(new Date(Date.now()+3*86400000));
+    const due=await env.DB.prepare("SELECT s.chat_id FROM subscriptions s WHERE s.is_active=1 AND s.reminded_3d=0 AND date(s.expires_at,'+3 hours','+30 minutes')=? LIMIT ?").bind(target,room()).all();
+    await Promise.all(due.results.map(async x=>{const r=await send(env,x.chat_id,'⏰ فقط ۳ روز تا پایان اشتراک همیار باقی مانده است.');if(r?.ok)await env.DB.prepare('UPDATE subscriptions SET reminded_3d=1 WHERE chat_id=?').bind(x.chat_id).run()}));
+  }
+  const n=room();if(n<=0)return;
+  const users=await env.DB.prepare("SELECT u.chat_id FROM users u WHERE u.is_approved=1 AND u.is_blocked=0 AND NOT EXISTS(SELECT 1 FROM daily_sends d WHERE d.chat_id=u.chat_id AND d.send_date=? AND d.kind='morning') LIMIT ?").bind(today,n).all();
+  if(!users.results.length)return;
+  const mot=await env.DB.prepare('SELECT text FROM daily_motivation_content WHERE send_date=?').bind(today).first();
+  const fallbackMot=await env.DB.prepare('SELECT text FROM motivations ORDER BY display_order,id LIMIT 1').first();
+  const text='🌱 پیام انگیزشی امروز\n\n'+(mot?.text||fallbackMot?.text||'هر روز فرصتی تازه برای پیشرفت است.');
+  const sent=await Promise.all(users.results.map(async u=>({chat_id:u.chat_id,result:await send(env,u.chat_id,text)})));
+  const successful=sent.filter(x=>x.result?.ok);
+  if(successful.length)await env.DB.batch(successful.map(u=>env.DB.prepare("INSERT OR IGNORE INTO daily_sends(chat_id,send_date,kind) VALUES(?,?,'morning')").bind(u.chat_id,today)));
+}
+// ثبت/تغییر حالت اتصال: /setup  (webhook)  یا  /setup?mode=poll
+async function setup(req,env,url){
+  const k=req.headers.get('X-Admin-Key')||url.searchParams.get('key');
+  if(!env.ADMIN_DASHBOARD_KEY||k!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
+  if(url.searchParams.get('mode')==='poll'){const r=await api(env,'deleteWebhook',{});await env.DB.prepare(UPSERT_SETTING).bind('webhook_active','0').run();return json({mode:'polling',result:r})}
+  const secret=env.WEBHOOK_SECRET;
+  if(!secret || !/^[A-Za-z0-9_-]{24,128}$/.test(secret))return json({error:'ابتدا WEBHOOK_SECRET با حداقل 24 نویسه از حروف و اعداد و _ و - در تنظیمات Worker ثبت کنید.'},400);
+  const hook=`${url.origin}/webhook/${secret}`;
+  const r=await api(env,'setWebhook',{url:hook,allowed_updates:ALLOWED,secret_token:secret});
+  if(!r.ok)await api(env,'deleteWebhook',{});
+  await env.DB.prepare(UPSERT_SETTING).bind('webhook_active',r.ok?'1':'0').run();
+  return json({mode:r.ok?'webhook':'polling (setWebhook ناموفق بود؛ حالت polling فعال می‌ماند)',webhook_url:hook.replace(/\/webhook\/.+$/,'/webhook/***'),result:r})
+}
+// صف پایدار وب‌هوک: از پردازش دوباره update و تداخل پیام‌های یک گفتگو جلوگیری می‌کند.
+async function enqueueWebhookUpdate(env,u){
+  const m=u.callback_query?.message||u.message;
+  const cid=m?.chat?.id;
+  if(!cid)return false;
+  await env.DB.prepare("INSERT OR IGNORE INTO incoming_updates(update_id,chat_id,payload,status,lease_until,created_at) VALUES(?,?,?,'pending',0,?)")
+    .bind(Number(u.update_id),String(cid),JSON.stringify(u),now()).run();
+  return true;
+}
+async function drainChatQueue(env,cid){
+  let lease=Date.now()+15*60*1000;
+  const lock=await env.DB.prepare("INSERT INTO chat_locks(chat_id,lease_until) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET lease_until=excluded.lease_until WHERE chat_locks.lease_until<?")
+    .bind(String(cid),lease,Date.now()).run();
+  if(!(lock.meta?.changes>0))return;
+  try{
+    for(let i=0;i<30;i++){
+      const row=await env.DB.prepare("SELECT update_id,payload FROM incoming_updates WHERE chat_id=? AND (status='pending' OR (status='processing' AND lease_until<?)) ORDER BY update_id LIMIT 1")
+        .bind(String(cid),Date.now()).first();
+      if(!row)break;
+      const refreshedLease=Date.now()+15*60*1000;
+      const refreshed=await env.DB.prepare("UPDATE chat_locks SET lease_until=? WHERE chat_id=? AND lease_until=?").bind(refreshedLease,String(cid),lease).run();
+      if(!(refreshed.meta?.changes>0))break;
+      lease=refreshedLease;
+      const itemLease=Date.now()+15*60*1000;
+      const claim=await env.DB.prepare("UPDATE incoming_updates SET status='processing',lease_until=? WHERE update_id=? AND (status='pending' OR (status='processing' AND lease_until<?))")
+        .bind(itemLease,row.update_id,Date.now()).run();
+      if(!(claim.meta?.changes>0))continue;
+      try{
+        const update=JSON.parse(row.payload);
+        const ok=await processUpdates(env,[update]);
+        if(!ok)throw Error('پردازش update با خطا مواجه شد');
+        await env.DB.prepare("UPDATE incoming_updates SET status='done',lease_until=0,processed_at=? WHERE update_id=?").bind(now(),row.update_id).run();
+      }catch(e){
+        await env.DB.prepare("UPDATE incoming_updates SET status=CASE WHEN attempts+1>=5 THEN 'failed' ELSE 'pending' END,lease_until=0,attempts=attempts+1 WHERE update_id=?").bind(row.update_id).run();
+        await log(env,cid,'queued_update_error',String(e),'error');
+        break;
+      }
+    }
+  }finally{
+    await env.DB.prepare("UPDATE chat_locks SET lease_until=0 WHERE chat_id=? AND lease_until=?").bind(String(cid),lease).run();
+  }
+}
+async function drainPendingChats(env){
+  const rows=await env.DB.prepare("SELECT DISTINCT chat_id FROM incoming_updates WHERE status='pending' OR (status='processing' AND lease_until<?) ORDER BY created_at LIMIT 20").bind(Date.now()).all();
+  for(const r of rows.results||[])await drainChatQueue(env,r.chat_id);
+}
+async function webhook(req,env,ctx,url){
+  const secret=env.WEBHOOK_SECRET;
+  if(!secret || String(secret).length<24)return json({ok:false,error:'WEBHOOK_SECRET باید حداقل 24 نویسه و در تنظیمات Worker ثبت شده باشد.'},503);
+  let got='';
+  try{got=url.pathname.split('/')[2]?decodeURIComponent(url.pathname.split('/')[2]):(req.headers.get('X-Webhook-Secret')||req.headers.get('X-Telegram-Bot-Api-Secret-Token')||'')}catch{return json({ok:false},403)}
+  if(got!==secret)return json({ok:false},403);
+  let u;try{u=await req.json()}catch{return json({ok:false},400)}
+  if(!u || (!u.message && !u.callback_query) || !Number.isSafeInteger(Number(u.update_id)))return json({ok:false,error:'ساختار update نامعتبر است.'},400);
+  await enqueueWebhookUpdate(env,u);
+  const chatId=String((u.callback_query?.message||u.message)?.chat?.id||'');
+  if(chatId)ctx.waitUntil(drainChatQueue(env,chatId));
+  return json({ok:true});
+}
+export default {
+  async fetch(req,env0,ctx){
+    const env={...env0,__ctx:ctx,__calls:0};let url=new URL(req.url);
+    if(url.pathname==='/health'||url.pathname==='/')return json({ok:true,service:'hamyar-cloudflare-worker',time:now()});
+    if(url.pathname.startsWith('/admin/api/'))return adminApi(req,env,url);
+    if(url.pathname==='/admin')return env.ASSETS.fetch(new Request(new URL('/index.html',url.origin),req));
+    if(url.pathname==='/setup')return setup(req,env,url);
+    if(url.pathname==='/setup-bale')return setupBale(req,env,url);
+    if(req.method==='POST'&&url.pathname.startsWith('/bale-webhook/'))return baleUpdate(req,env,url);
+    if(req.method==='POST'&&(url.pathname==='/webhook'||url.pathname.startsWith('/webhook/')))return webhook(req,env,ctx,url);
+    return json({error:'not found'},404)
+  },
+  async scheduled(event,env0,ctx){
+    const env={...env0,__ctx:ctx,__calls:0};
+    ctx.waitUntil((async()=>{try{await drainPendingChats(env)}catch(e){await log(env,null,'queue_error',String(e),'error')}try{await poll(env)}catch(e){await log(env,null,'poll_error',String(e),'error')}try{await tick(env)}catch(e){await log(env,null,'tick_error',String(e),'error')}})());
+  }
+};

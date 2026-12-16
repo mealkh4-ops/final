@@ -1,0 +1,40 @@
+name = "hamyar-bot"
+main = "src/index.js"
+compatibility_date = "2026-12-13"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[triggers]
+# هر دقیقه: (۱) polling جایگزین فقط وقتی webhook فعال نیست  (۲) ارسال دسته‌ای پیام صبحگاهی/یادآوری بین ۸ تا ۱۰ صبح تهران
+crons = ["* * * * *"]
+
+# اجرای Worker نزدیک D1 برای کم شدن تاخیر کوئری‌های پشت‌سرهم
+[placement]
+mode = "smart"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "hamyar-db"
+database_id = "4df72836-dedc-493c-b8c5-7bcfb3a730c3"
+migrations_dir = "migrations"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[vars]
+BOT_USERNAME = "hamyarr_bot"
+SUBSCRIPTION_PRICE = "99000"
+SUBSCRIPTION_DAYS = "30"
+REFERRAL_BONUS = "50000"
+MIN_WITHDRAW = "100000"
+MAX_UPLOAD_MB = "40"
+MAX_PDF_PAGES = "300"
+# سقف فراخوانی خارجی در هر اجرای cron (پلن رایگان: 50). در پلن پولی می‌توانید بیشتر کنید، مثلاً 900
+SUBREQ_BUDGET = "45"
+SUPPORT_USERNAME = "support"
+# Optional processor for PDF/image jobs; do not put secret values here.
+
+BALE_BOT_USERNAME = "hamyarpaybot"
