@@ -37,4 +37,4 @@ SUBREQ_BUDGET = "45"
 SUPPORT_USERNAME = "support"
 # Optional processor for PDF/image jobs; do not put secret values here.
 
-BALE_BOT_USERNAME = "YOUR_BALE_BOT_USERNAME"
+BALE_BOT_USERNAME = "hamyarpaybot"
