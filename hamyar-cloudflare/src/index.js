@@ -5,6 +5,8 @@ const GRADES=['هفتم','هشتم','نهم'];
 const sortChapters=items=>items.sort((a,b)=>{const norm=v=>String(v).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d));return norm(a).localeCompare(norm(b),'fa',{numeric:true,sensitivity:'base'});});
 const now=()=>new Date().toISOString();
 const faDate=d=>new Intl.DateTimeFormat('en-CA',{timeZone:TEHRAN,year:'numeric',month:'2-digit',day:'2-digit'}).format(d);
+const faDateTime=d=>new Intl.DateTimeFormat('fa-IR-u-ca-persian',{timeZone:TEHRAN,weekday:'long',year:'numeric',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(d));
+async function ensureReferralCode(env,cid){let u=await user(env,cid);if(u?.referral_code)return u.referral_code;for(let i=0;i<4;i++){const code=crypto.randomUUID().replace(/-/g,'').slice(0,9).toUpperCase();try{const r=await env.DB.prepare('UPDATE users SET referral_code=? WHERE chat_id=? AND (referral_code IS NULL OR referral_code=\'\')').bind(code,String(cid)).run();if(r.meta?.changes>0)return code;const again=await user(env,cid);if(again?.referral_code)return again.referral_code;}catch(e){if(i===3)throw e;}}throw Error('ساخت کد دعوت ناموفق بود');}
 const json=(o,s=200)=>new Response(JSON.stringify(o),{status:s,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store'}});
 const esc=(s)=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // اجرای کار در پس‌زمینه (بدون مسدود کردن پاسخ به کاربر)
@@ -25,8 +27,8 @@ async function user(env,cid){return env.DB.prepare('SELECT * FROM users WHERE ch
 async function active(env,cid){let r=await env.DB.prepare('SELECT expires_at,is_active FROM subscriptions WHERE chat_id=?').bind(String(cid)).first();return !!(r&&r.is_active&&r.expires_at&&Date.parse(r.expires_at)>Date.now())}
 async function purchased(env,cid){let [p,s]=await Promise.all([env.DB.prepare("SELECT id FROM payments WHERE chat_id=? AND status='approved' LIMIT 1").bind(String(cid)).first(),env.DB.prepare('SELECT expires_at FROM subscriptions WHERE chat_id=?').bind(String(cid)).first()]);return !!(p||s?.expires_at)}
 function authenticated(u){if(!u)return false;if(u.user_type==='free')return true;if(u.user_type!=='student'||!GRADES.includes(u.grade||''))return false;return GRADES.includes(u.grade||'')}
-async function start(env,cid,mid){let b=[[btn('🎓 دانش‌آموز هستم','reg:type:student')],[btn('🧰 کاربر آزاد هستم','reg:type:free')]];let t='سلام! به همیار خوش آمدید 🌟\n\nامکانات همیار: درسنامه و نمونه‌سؤال، ابزارهای PDF و تصویر، ترجمه، انگیزشی، روزشمار، درآمدزایی و اشتراک.\n\nبرای شروع نوع حساب خود را انتخاب کنید.';await send(env,cid,'برای بازگشت در هر مرحله، دکمه ثابت «🏠 منوی اصلی» را بزنید.');if(mid)await edit(env,cid,mid,t,b);else await inline(env,cid,t,b)}
-async function menu(env,cid,mid){let u=await env.DB.prepare("SELECT u.*,CASE WHEN s.is_active=1 AND julianday(s.expires_at)>julianday('now') THEN 1 ELSE 0 END AS menu_active,CASE WHEN EXISTS(SELECT 1 FROM payments p WHERE p.chat_id=u.chat_id AND p.status='approved') OR COALESCE(s.expires_at,'')<>'' THEN 1 ELSE 0 END AS menu_bought FROM users u LEFT JOIN subscriptions s ON s.chat_id=u.chat_id WHERE u.chat_id=?").bind(String(cid)).first();if(!authenticated(u))return start(env,cid,mid);let sub=!!u.menu_active,bought=!!u.menu_bought,rows=[];if(u.user_type==='student')rows.push([btn('📚 درسنامه','m:lessons')],[btn('📝 نمونه سوالات','m:samples')]);rows.push([btn('🛠 ابزارها','m:tools')],[btn('🌱 انگیزشی','m:motivation')],[btn('⏳ روزشمار','m:countdown')]);rows.push([btn('💰 درآمدزایی','m:invite')]);if(!sub)rows.push([btn('💳 خرید اشتراک','m:payment')]);rows.push([btn('👤 پروفایل','m:profile')]);let t='🏠 منوی اصلی همیار\n\n'+(u.user_type==='student'?'حساب دانش‌آموزی':'حساب کاربر آزاد');if(u.user_type==='student'&&!sub)t+='\n\n🔒 برای دریافت محتوای آموزشی و استفاده از ابزارها، اشتراک تهیه کنید.';if(mid){let r=await edit(env,cid,mid,t,rows);if(!r.ok)await inline(env,cid,t,rows)}else await inline(env,cid,t,rows)}
+async function start(env,cid,mid){let b=[[btn('🎓 دانش‌آموز هستم','reg:type:student')],[btn('🧰 کاربر آزاد هستم','reg:type:free')]];let t='سلام! به همیار خوش آمدید 🌟\n\nامکانات همیار: درسنامه و نمونه‌سؤال، ابزارهای PDF و تصویر، ترجمه، انگیزشی، درآمدزایی و اشتراک.\n\nبرای شروع نوع حساب خود را انتخاب کنید.';await send(env,cid,'برای بازگشت در هر مرحله، دکمه ثابت «🏠 منوی اصلی» را بزنید.');if(mid)await edit(env,cid,mid,t,b);else await inline(env,cid,t,b)}
+async function menu(env,cid,mid){let u=await env.DB.prepare("SELECT u.*,CASE WHEN s.is_active=1 AND julianday(s.expires_at)>julianday('now') THEN 1 ELSE 0 END AS menu_active,CASE WHEN EXISTS(SELECT 1 FROM payments p WHERE p.chat_id=u.chat_id AND p.status='approved') OR COALESCE(s.expires_at,'')<>'' THEN 1 ELSE 0 END AS menu_bought FROM users u LEFT JOIN subscriptions s ON s.chat_id=u.chat_id WHERE u.chat_id=?").bind(String(cid)).first();if(!authenticated(u))return start(env,cid,mid);let sub=!!u.menu_active,bought=!!u.menu_bought,rows=[];if(u.user_type==='student')rows.push([btn('📚 درسنامه','m:lessons')],[btn('📝 نمونه سوالات','m:samples')]);rows.push([btn('🛠 ابزارها','m:tools')],[btn('🌱 انگیزشی','m:motivation')]);rows.push([btn('💰 درآمدزایی','m:invite')]);if(!sub)rows.push([btn('💳 خرید اشتراک','m:payment')]);rows.push([btn('👤 پروفایل','m:profile')]);let t='🏠 منوی اصلی همیار\n\n'+(u.user_type==='student'?'حساب دانش‌آموزی':'حساب کاربر آزاد');if(u.user_type==='student'&&!sub)t+='\n\n🔒 برای دریافت محتوای آموزشی و استفاده از ابزارها، اشتراک تهیه کنید.';if(mid){let r=await edit(env,cid,mid,t,rows);if(!r.ok)await inline(env,cid,t,rows)}else await inline(env,cid,t,rows)}
 async function requireSub(env,cid,mid){let b=[[btn('💳 خرید اشتراک','m:payment')],[btn('🏠 منوی اصلی','m:home')]];if(mid)await edit(env,cid,mid,'🔒 این قابلیت به اشتراک فعال نیاز دارد.',b);else await inline(env,cid,'🔒 این قابلیت به اشتراک فعال نیاز دارد.',b)}
 async function paymentMenu(env,cid,mid){
   const price=Number(env.SUBSCRIPTION_PRICE||99000),days=Number(env.SUBSCRIPTION_DAYS||30);
@@ -34,8 +36,7 @@ async function paymentMenu(env,cid,mid){
   const b=[[btn('پرداخت با کیف پول بله','p:bale')],[btn('🏠 منوی اصلی','m:home')]];
   if(mid)await edit(env,cid,mid,t,b);else await inline(env,cid,t,b);
 }
-async function countdown(env,cid){let date=await env.DB.prepare("SELECT value FROM bot_settings WHERE key='TIZHOOSHAN_DATE'").first();let d=date?.value;if(!d)return '⏳ روزشمار\n\nتاریخ رسمی این آزمون هنوز توسط مدیر ثبت نشده است.';let n=Math.ceil((new Date(d+'T00:00:00+03:30')-Date.now())/86400000);return `⏳ روزشمار تا آزمون\nتاریخ: ${d}\n${n>=0?`${n} روز باقی مانده`:`${Math.abs(n)} روز از تاریخ گذشته`}`}
-async function motivation(env,cid){let r=await env.DB.prepare('SELECT text FROM motivations ORDER BY id').all();if(!r.results.length)return send(env,cid,'🌱 هر روز فرصتی تازه برای پیشرفت است.');let cur=await env.DB.prepare('SELECT position FROM motivation_cursor WHERE id=1').first(),i=(cur?.position||0)%r.results.length;await env.DB.prepare('UPDATE motivation_cursor SET position=? WHERE id=1').bind(i+1).run();return send(env,cid,'🌱 '+r.results[i].text)}
+async function motivation(env,cid){let r=await env.DB.prepare('SELECT text FROM motivations ORDER BY display_order,id').all();if(!r.results.length)return send(env,cid,'🌱 هر روز فرصتی تازه برای پیشرفت است.');let cur=await env.DB.prepare('SELECT position FROM motivation_cursor WHERE id=1').first(),i=(cur?.position||0)%r.results.length;await env.DB.prepare('UPDATE motivation_cursor SET position=? WHERE id=1').bind(i+1).run();return send(env,cid,'🌱 '+r.results[i].text)}
 async function showTools(env,cid,mid){let b=[[btn('🧩 ادغام PDF','t:merge')],[btn('✂️ تقطیع PDF','t:split')],[btn('🖼 عکس به PDF','t:img2pdf')],[btn('📄 PDF به عکس','t:pdf2img')],[btn('🌐 ترجمه متن','t:translate')],[btn('🏠 منوی اصلی','m:home')]];if(mid)await edit(env,cid,mid,'🛠 ابزارهای همیار را انتخاب کنید:',b);else await inline(env,cid,'🛠 ابزارهای همیار را انتخاب کنید:',b)}
 async function sendContent(env,cid,rows){
   if(!rows.length)return send(env,cid,'برای این دسته هنوز فایلی ثبت نشده است.');
@@ -46,7 +47,7 @@ async function sendContent(env,cid,rows){
   }
   if(failed)await send(env,cid,`⚠️ ارسال ${failed} فایل از ${rows.length} فایل ناموفق بود. لطفاً کمی بعد دوباره تلاش کنید.`);
 }
-async function contentMenu(env,cid,mid,kind){let u=await user(env,cid);if(!u||u.user_type!=='student'||!(await active(env,cid)))return requireSub(env,cid,mid);let rows=await env.DB.prepare('SELECT DISTINCT subject FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') ORDER BY subject').bind(kind,u.grade,u.field||'').all();if(!rows.results.length)return send(env,cid,'هنوز محتوایی برای پایه شما ثبت نشده است.');let b=rows.results.map((x,i)=>[btn(x.subject,`c:s:${kind}:${i}`)]);await state(env,cid,'nav_subject',{kind,subjects:rows.results.map(x=>x.subject)});b.push([btn('🏠 منوی اصلی','m:home')]);await edit(env,cid,mid,kind==='note'?'📚 درسنامه | درس موردنظر را انتخاب کنید:':'📝 نمونه‌سؤال | درس موردنظر را انتخاب کنید:',b)}
+async function contentMenu(env,cid,mid,kind){let u=await user(env,cid);if(!u||u.user_type!=='student'||!(await active(env,cid)))return requireSub(env,cid,mid);let rows=await env.DB.prepare('SELECT subject,MIN(subject_order) AS ord FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') GROUP BY subject ORDER BY ord,subject').bind(kind,u.grade,u.field||'').all();if(!rows.results.length)return send(env,cid,'هنوز محتوایی برای پایه شما ثبت نشده است.');let b=rows.results.map((x,i)=>[btn(x.subject,`c:s:${kind}:${i}`)]);await state(env,cid,'nav_subject',{kind,subjects:rows.results.map(x=>x.subject)});b.push([btn('🏠 منوی اصلی','m:home')]);await edit(env,cid,mid,kind==='note'?'📚 درسنامه | درس موردنظر را انتخاب کنید:':'📝 نمونه‌سؤال | درس موردنظر را انتخاب کنید:',b)}
 async function adminMenu(env,cid,mid){let b=[[btn('➕ افزودن درسنامه','a:add:note')],[btn('➕ افزودن نمونه‌سؤال','a:add:sample')],[btn('🗂 مدیریت و حذف محتوا','a:manage')],[btn('💳 بررسی پرداخت‌ها','a:payments')],[btn('📊 آمار و گزارش','a:stats')],[btn('👤 مدیریت کاربران','a:users')],[btn('⚙️ تنظیم مدیر بررسی فیش','a:setpay')],[btn('🏠 منوی اصلی','m:home')]];if(mid)await edit(env,cid,mid,'پنل مدیریت همیار:',b);else await inline(env,cid,'پنل مدیریت همیار:',b)}
 async function isAdmin(env,cid){
   return !!env.ADMIN_ID && String(cid)===String(env.ADMIN_ID);
@@ -107,28 +108,44 @@ async function deleteUserData(env,cid){
 }
 async function approveBalePayment(env,paymentRef,chatId,pay){
   const p=await env.DB.prepare("SELECT * FROM payments WHERE payment_ref=? AND gateway='bale'").bind(paymentRef).first();
-  if(!p)return false;
+  if(!p)return {ok:false,reason:'payment_not_found'};
   const expected=Number(p.amount)*10;
-  if(String(pay.currency||'')!=='IRR'||Number(pay.total_amount)!==expected)return false;
-  const tx=String(pay.provider_payment_charge_id||pay.telegram_payment_charge_id||pay.transaction_id||'');
-  if(p.status==='approved')return String(p.transaction_id||'')===tx;
-  if(p.status!=='pending')return false;
+  if(String(pay.currency||'')!=='IRR'||Number(pay.total_amount)!==expected)return {ok:false,reason:'amount_or_currency_mismatch'};
+  const tx=String(pay.provider_payment_charge_id||pay.telegram_payment_charge_id||pay.transaction_id||pay.trace_no||pay.traceNo||'').trim();
+  if(p.status==='approved')return {ok:true,duplicate:true,payment:p,trackingCode:p.tracking_code||tx||('HY-'+String(paymentRef).slice(0,12).toUpperCase())};
+  if(p.status!=='pending')return {ok:false,reason:'payment_not_pending'};
   const days=Math.max(1,Math.min(3650,Math.floor(Number(env.SUBSCRIPTION_DAYS||30))));
   const old=await env.DB.prepare('SELECT expires_at FROM subscriptions WHERE chat_id=? AND is_active=1').bind(String(p.chat_id)).first();
   const base=old?.expires_at&&Date.parse(old.expires_at)>Date.now()?Date.parse(old.expires_at):Date.now();
   const expiry=new Date(base+days*86400000).toISOString();
+  const trackingCode=tx||('HY-'+String(paymentRef).slice(0,12).toUpperCase());
   const bonus=Number(env.REFERRAL_BONUS||50000),reviewToken=crypto.randomUUID();
   const result=await env.DB.batch([
-    env.DB.prepare("UPDATE payments SET status='approved',reviewed_at=?,transaction_id=?,bale_chat_id=?,review_token=? WHERE id=? AND status='pending'").bind(now(),tx||null,String(chatId),reviewToken,p.id),
+    env.DB.prepare("UPDATE payments SET status='approved',reviewed_at=?,transaction_id=?,tracking_code=?,bale_chat_id=?,review_token=? WHERE id=? AND status='pending'").bind(now(),tx||null,trackingCode,String(chatId),reviewToken,p.id),
     env.DB.prepare("INSERT INTO subscriptions(chat_id,expires_at,is_active,reminded_3d,updated_at) SELECT ?,?,1,0,? WHERE EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?) ON CONFLICT(chat_id) DO UPDATE SET expires_at=excluded.expires_at,is_active=1,reminded_3d=0,updated_at=excluded.updated_at").bind(String(p.chat_id),expiry,now(),p.id,reviewToken),
     env.DB.prepare("UPDATE users SET referral_credit=referral_credit+? WHERE chat_id=(SELECT inviter_id FROM referrals WHERE invitee_id=? AND purchased=0 AND credited=0) AND EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?)").bind(bonus,String(p.chat_id),p.id,reviewToken),
     env.DB.prepare("UPDATE referrals SET purchased=1,credited=1 WHERE invitee_id=? AND purchased=0 AND EXISTS(SELECT 1 FROM payments WHERE id=? AND status='approved' AND review_token=?)").bind(String(p.chat_id),p.id,reviewToken)
   ]);
-  if(!(result?.[0]?.meta?.changes>0))return false;
-  await log(env,p.chat_id,'bale_payment_approved',`payment_id=${p.id}; transaction=${tx}`);
-  await send(env,p.chat_id,'✅ پرداخت بله با موفقیت تأیید شد و اشتراک شما فعال شد.');
+  if(!(result?.[0]?.meta?.changes>0))return {ok:false,reason:'concurrent_or_duplicate'};
+  const saved=await env.DB.prepare('SELECT * FROM payments WHERE id=?').bind(p.id).first();
+  await log(env,p.chat_id,'bale_payment_approved',`payment_id=${p.id}; tracking=${trackingCode}; transaction=${tx}`);
+  return {ok:true,duplicate:false,payment:saved,trackingCode,expiry};
+}
+async function notifyBalePayment(env,paymentResult,baleChatId){
+  const p=paymentResult.payment,trackingCode=paymentResult.trackingCode;
+  const sub=await env.DB.prepare('SELECT expires_at FROM subscriptions WHERE chat_id=?').bind(String(p.chat_id)).first();
+  if(p.bale_notified_at)return;
+  const date=faDateTime(p.reviewed_at||now());
+  const expiry=faDateTime(paymentResult.expiry||sub?.expires_at||now());
+  const message=`✅ پرداخت شما با موفقیت انجام شد.\n\nکد پیگیری: ${trackingCode}\nمبلغ: ${Number(p.amount).toLocaleString('fa-IR')} تومان\nزمان پرداخت: ${date}\n\nاشتراک همیار فعال شد.\nپایان اشتراک: ${expiry}`;
+  const baleSent=await baleApi(env,'sendMessage',{chat_id:baleChatId,text:message});
+  if(!baleSent?.ok)throw Error('ارسال کد پیگیری به کاربر بله ناموفق بود: '+(baleSent?.description||'unknown'));
+  const soroushSent=await send(env,p.chat_id,`✅ پرداخت بله با موفقیت تأیید شد.\n\n🔎 کد پیگیری: ${trackingCode}\n💳 مبلغ: ${Number(p.amount).toLocaleString('fa-IR')} تومان\n🕒 زمان پرداخت: ${date}\n📅 پایان اشتراک: ${expiry}\n\nاشتراک شما در همیار فعال شد.`);
+  if(!soroushSent?.ok)throw Error('ارسال تأیید پرداخت به سروش ناموفق بود: '+(soroushSent?.description||'unknown'));
+  const adminId=String(env.ADMIN_ID||'');
+  if(adminId)await send(env,adminId,`💳 پرداخت موفق بله\nکاربر سروش: ${p.chat_id}\nکاربر بله: ${baleChatId}\nمبلغ: ${Number(p.amount).toLocaleString('fa-IR')} تومان\nکد پیگیری: ${trackingCode}\nشناسه تراکنش درگاه: ${p.transaction_id||'ارائه نشده'}\nزمان: ${date}`);
+  await env.DB.prepare('UPDATE payments SET bale_notified_at=? WHERE id=? AND bale_notified_at IS NULL').bind(now(),p.id).run();
   await menu(env,p.chat_id);
-  return true;
 }
 async function baleUpdate(req,env,url){
   const secret=env.BALE_WEBHOOK_SECRET;
@@ -146,9 +163,10 @@ async function baleUpdate(req,env,url){
     const cid=m.chat?.id;
     if(m.successful_payment){
       const pay=m.successful_payment;
-      const ok=await approveBalePayment(env,String(pay.invoice_payload||''),cid,pay);
-      await baleApi(env,'sendMessage',{chat_id:cid,text:ok?'پرداخت تأیید شد. اشتراک شما فعال است.':'پرداخت دریافت شد، اما تطبیق سفارش انجام نشد. لطفاً با پشتیبانی تماس بگیرید.'});
-      return json({ok:true});
+      const result=await approveBalePayment(env,String(pay.invoice_payload||''),cid,pay);
+      if(result.ok){if(!result.payment.bale_notified_at)await notifyBalePayment(env,result,cid);return json({ok:true,paid:true,duplicate:!!result.duplicate});}
+      await baleApi(env,'sendMessage',{chat_id:cid,text:'پرداخت دریافت شد، اما تطبیق سفارش انجام نشد. لطفاً با پشتیبانی همیار تماس بگیرید.'});
+      return json({ok:true,paid:false});
     }
     const txt=String(m.text||'').trim();
     const match=txt.match(/^\/start(?:@\w+)?\s+pay_([A-Za-z0-9]+)$/);
@@ -157,9 +175,9 @@ async function baleUpdate(req,env,url){
       if(!p)return baleApi(env,'sendMessage',{chat_id:cid,text:'این درخواست پرداخت معتبر نیست یا منقضی شده است. از ربات همیار دوباره درخواست پرداخت کنید.'}).then(()=>json({ok:true}));
       await env.DB.prepare('UPDATE payments SET bale_chat_id=? WHERE id=?').bind(String(cid),p.id).run();
       const amount=Number(p.amount)*10;
-      const inv=await baleApi(env,'sendInvoice',{chat_id:cid,title:'اشتراک همیار',description:`اشتراک ${Number(env.SUBSCRIPTION_DAYS||30)} روزه همیار`,payload:ref,provider_token:env.BALE_PROVIDER_TOKEN,prices:[{label:'اشتراک همیار',amount}]});
+      const inv=await baleApi(env,'sendInvoice',{chat_id:cid,title:'اشتراک همیار',description:`اشتراک ${Number(env.SUBSCRIPTION_DAYS||30)} روزه همیار`,payload:ref,provider_token:env.BALE_PROVIDER_TOKEN,currency:'IRR',prices:[{label:'اشتراک همیار',amount}],is_flexible:false});
       if(!inv.ok)await baleApi(env,'sendMessage',{chat_id:cid,text:'ساخت فاکتور پرداخت ناموفق بود. لطفاً بعداً دوباره تلاش کنید.'});
-      return json({ok:true});
+      return json({ok:true,invoice:!!inv.ok});
     }
     if(txt.startsWith('/start'))return baleApi(env,'sendMessage',{chat_id:cid,text:'سلام! برای خرید اشتراک، ابتدا از ربات همیار در سروش درخواست پرداخت با بله را ثبت کنید و سپس از لینک پرداخت وارد این بازو شوید.'}).then(()=>json({ok:true}));
   }
@@ -175,6 +193,27 @@ async function setupBale(req,env,url){
   await env.DB.prepare(UPSERT_SETTING).bind('bale_webhook_active',r.ok?'1':'0').run();
   return json({ok:!!r.ok,webhook_url:hook.replace(/\/bale-webhook\/.+$/,'/bale-webhook/***'),result:r});
 }
+async function revenuePanel(env,cid,mid){
+  const u=await user(env,cid);
+  if(!u?.revenue_terms_accepted_at){
+    const text='💰 به بخش درآمدزایی همیار خوش آمدید!\n\nبا دعوت دوستان به همیار می‌توانید اعتبار هدیه دریافت کنید.\n\n📌 شرایط و قوانین\n۱) لینک دعوت فقط پس از داشتن اشتراک فعال نمایش داده می‌شود.\n۲) دعوت زمانی موفق محسوب می‌شود که فرد دعوت‌شده با لینک اختصاصی شما ثبت‌نام کند و خرید اشتراک او با موفقیت تأیید شود.\n۳) اعتبار پس از تأیید پرداخت به حساب شما افزوده می‌شود.\n۴) حداقل مبلغ درخواست تسویه ۱۰۰٬۰۰۰ تومان است.\n۵) درخواست تسویه پس از بررسی مدیر انجام می‌شود و ثبت درخواست به‌معنای پرداخت قطعی نیست.\n۶) کاربران زیر ۱۸ سال برای تسویه باید با اطلاع و اجازه ولی قانونی اقدام کنند.\n۷) استفاده از دعوت‌نامه‌های جعلی، ثبت‌نام تکراری یا سوءاستفاده موجب لغو اعتبار می‌شود.\n\nبا انتخاب «می‌پذیرم» تأیید می‌کنید شرایط را خوانده‌اید.';
+    const buttons=[[btn('✅ شرایط را می‌پذیرم','rev:accept')],[btn('❌ فعلاً نمی‌پذیرم','rev:decline')],[btn('🏠 منوی اصلی','m:home')]];
+    return mid?edit(env,cid,mid,text,buttons):inline(env,cid,text,buttons);
+  }
+  if(!(await active(env,cid))){
+    const text='🔒 برای فعال شدن پنل درآمدزایی، باید اشتراک فعال داشته باشید.\n\nپس از خرید اشتراک، دوباره وارد بخش درآمدزایی شوید.';
+    const buttons=[[btn('💳 خرید اشتراک','m:payment')],[btn('🏠 منوی اصلی','m:home')]];
+    return mid?edit(env,cid,mid,text,buttons):inline(env,cid,text,buttons);
+  }
+  const code=await ensureReferralCode(env,cid);
+  const balance=await env.DB.prepare('SELECT COALESCE(referral_credit,0) AS credit FROM users WHERE chat_id=?').bind(String(cid)).first();
+  const stats=await env.DB.prepare('SELECT COUNT(*) total,COALESCE(SUM(purchased),0) bought FROM referrals WHERE inviter_id=?').bind(String(cid)).first();
+  const link=`https://splus.ir/${env.BOT_USERNAME||'hamyarr_bot'}?start=ref_${code}`;
+  const credit=Number(balance?.credit||0),total=Number(stats?.total||0),bought=Number(stats?.bought||0);
+  const text=`💰 پنل درآمدزایی همیار\n\n💳 اعتبار قابل تسویه\n${credit.toLocaleString('fa-IR')} تومان\n\n👥 آمار دعوت‌ها\nدعوت‌شده: ${total.toLocaleString('fa-IR')} نفر\nخریدار اشتراک: ${bought.toLocaleString('fa-IR')} نفر\n\n🔑 کد دعوت اختصاصی شما\n${code}\n\n🔗 لینک دعوت\n${link}\n\nحداقل درخواست تسویه: ${Number(env.MIN_WITHDRAW||100000).toLocaleString('fa-IR')} تومان`;
+  const buttons=[[btn('💸 درخواست تسویه','m:withdraw')],[btn('🔄 به‌روزرسانی اعتبار','m:invite')],[btn('🏠 منوی اصلی','m:home')]];
+  return mid?edit(env,cid,mid,text,buttons):inline(env,cid,text,buttons);
+}
 async function handleCallback(env,cb){let m=cb.message||{},cid=m.chat?.id,mid=m.message_id,data=cb.data||'';if(!cid)return;bg(env,api(env,'answerCallbackQuery',{callback_query_id:cb.id}));log(env,cid,'callback',data);let u=await user(env,cid),admin=await isAdmin(env,cid),reviewAction=data==='a:payments'||data.startsWith('a:payok:')||data.startsWith('a:payno:'),payReviewer=admin||(reviewAction&&await canReviewPayments(env,cid));if(u?.is_blocked&&!admin)return send(env,cid,'⛔ دسترسی حساب شما محدود شده است.');if(data.startsWith('reg:type:')){let kind=data.split(':')[2];if(!['student','free'].includes(kind))return;await env.DB.prepare('UPDATE users SET user_type=?,grade=?,field=?,is_approved=1 WHERE chat_id=?').bind(kind,kind==='free'?'':'', '',String(cid)).run();if(kind==='student'){await edit(env,cid,mid,'پایه تحصیلی را انتخاب کنید:',GRADES.map(g=>[btn(g,'reg:grade:'+g)]))}else await menu(env,cid,mid);return}if(data.startsWith('reg:grade:')){let g=data.slice(10);if(!GRADES.includes(g))return;await env.DB.prepare('UPDATE users SET grade=? WHERE chat_id=?').bind(g,String(cid)).run();await menu(env,cid,mid);return}if(!admin&&!payReviewer&&!authenticated(u))return start(env,cid,mid);
 if(data==='m:home'){await clearState(env,cid);return menu(env,cid,mid)}if(data==='m:payment')return paymentMenu(env,cid,mid);if(data==='p:bale'){
   if(!env.BALE_BOT_USERNAME||!env.BALE_PROVIDER_TOKEN)return send(env,cid,'درگاه بله هنوز توسط مدیر پیکربندی نشده است.');
@@ -184,18 +223,9 @@ if(data==='m:home'){await clearState(env,cid);return menu(env,cid,mid)}if(data==
   const link=`https://ble.ir/${env.BALE_BOT_USERNAME}?start=pay_${paymentRef}`;
   return inline(env,cid,`برای پرداخت امن، وارد بازوی رسمی همیار در بله شوید و فاکتور کیف پول را پرداخت کنید.\n\nمبلغ: ${amountToman.toLocaleString('fa-IR')} تومان (${amountRial.toLocaleString('fa-IR')} ریال)`,[[{text:'باز کردن پرداخت در بله',url:link}],[btn('↩️ بازگشت','m:payment')]]);
 }
-if(data==='p:receipt'){await state(env,cid,'receipt_wait');return send(env,cid,'ارسال فیش دستی غیرفعال است؛ لطفاً از پرداخت کیف پول بله استفاده کنید.')}if(data==='m:profile'){let exp=await env.DB.prepare('SELECT expires_at FROM subscriptions WHERE chat_id=?').bind(String(cid)).first();return edit(env,cid,mid,`👤 پروفایل\nنام: ${u.first_name||'—'}\nنوع حساب: ${u.user_type}\nپایه: ${u.grade||'—'}\nرشته: ${u.field||'—'}\nاشتراک: ${await active(env,cid)?String(exp?.expires_at||'—').slice(0,10):'غیرفعال'}` ,[[btn('🏠 منوی اصلی','m:home')]])}if(data==='m:countdown')return edit(env,cid,mid,await countdown(env,cid),[[btn('🏠 منوی اصلی','m:home')]]);if(data==='m:motivation')return motivation(env,cid);if(data==='m:tools'){if(!(await active(env,cid)))return requireSub(env,cid,mid);return showTools(env,cid,mid)}if(data==='m:lessons'||data==='m:samples')return contentMenu(env,cid,mid,data==='m:lessons'?'note':'sample');if(data==='m:invite'){
-  const balance=await env.DB.prepare('SELECT COALESCE(referral_credit,0) AS credit FROM users WHERE chat_id=?').bind(String(cid)).first();
-  const stats=await env.DB.prepare('SELECT COUNT(*) total,SUM(purchased) bought FROM referrals WHERE inviter_id=?').bind(String(cid)).first();
-  const hasSub=await purchased(env,cid),lines=['💰 درآمدزایی','',`اعتبار قابل تسویه: ${Number(balance?.credit||0).toLocaleString('fa-IR')} تومان`,`دعوت‌شده: ${Number(stats?.total||0).toLocaleString('fa-IR')}`,`خریدار اشتراک: ${Number(stats?.bought||0).toLocaleString('fa-IR')}`,''],buttons=[];
-  if(hasSub){const link=`https://splus.ir/${env.BOT_USERNAME||'hamyarr_bot'}?start=ref_${cid}`;lines.push('🔗 لینک اختصاصی دعوت شما:',link);}
-  else {lines.push('برای فعال شدن لینک دعوت، ابتدا اشتراک مجموعه را خریداری کنید.');buttons.push([btn('💳 خرید اشتراک','m:payment')]);}
-  buttons.push([btn('💸 درخواست تسویه حساب','m:withdraw')],[btn('🏠 منوی اصلی','m:home')]);
-  return edit(env,cid,mid,lines.join('\n'),buttons);
-}
-if(data==='m:withdraw'){const bal=await env.DB.prepare('SELECT COALESCE(referral_credit,0) credit FROM users WHERE chat_id=?').bind(String(cid)).first();const amount=Number(bal?.credit||0);if(amount<Number(env.MIN_WITHDRAW||100000))return send(env,cid,`حداقل مبلغ درخواست تسویه ۱۰۰٬۰۰۰ تومان است.\nاعتبار فعلی شما: ${amount.toLocaleString('fa-IR')} تومان`);await state(env,cid,'withdraw_card',{amount});return send(env,cid,`مبلغ قابل تسویه: ${amount.toLocaleString('fa-IR')} تومان\nلطفاً شماره کارت بانکی به نام خودتان را ارسال کنید:`)}
+if(data==='p:receipt'){await state(env,cid,'receipt_wait');return send(env,cid,'ارسال فیش دستی غیرفعال است؛ لطفاً از پرداخت کیف پول بله استفاده کنید.')}if(data==='m:profile'){let exp=await env.DB.prepare('SELECT expires_at,updated_at FROM subscriptions WHERE chat_id=?').bind(String(cid)).first();const isActive=await active(env,cid);const expiry=exp?.expires_at?faDateTime(exp.expires_at):'—';const started=exp?.updated_at?faDateTime(exp.updated_at):'—';return edit(env,cid,mid,`👤 پروفایل\nنام: ${u.first_name||'—'}\nنوع حساب: ${u.user_type}\nپایه: ${u.grade||'—'}\nرشته: ${u.field||'—'}\nوضعیت اشتراک: ${isActive?'فعال':'غیرفعال'}\nتاریخ شروع/تمدید: ${started}\nتاریخ و ساعت پایان: ${expiry}` ,[[btn('🏠 منوی اصلی','m:home')]])}if(data==='m:motivation')return motivation(env,cid);if(data==='m:tools'){if(!(await active(env,cid)))return requireSub(env,cid,mid);return showTools(env,cid,mid)}if(data==='m:lessons'||data==='m:samples')return contentMenu(env,cid,mid,data==='m:lessons'?'note':'sample');if(data==='m:invite')return revenuePanel(env,cid,mid);if(data==='rev:accept'){await env.DB.prepare('UPDATE users SET revenue_terms_accepted_at=COALESCE(revenue_terms_accepted_at,?) WHERE chat_id=?').bind(now(),String(cid)).run();return revenuePanel(env,cid,mid)}if(data==='rev:decline')return edit(env,cid,mid,'شرایط درآمدزایی پذیرفته نشد. هر زمان خواستید می‌توانید دوباره وارد این بخش شوید.',[[btn('↩️ بازگشت به درآمدزایی','m:invite')],[btn('🏠 منوی اصلی','m:home')]]);if(data==='m:withdraw'){const revUser=await user(env,cid);if(!revUser?.revenue_terms_accepted_at)return revenuePanel(env,cid,mid);if(!(await active(env,cid)))return revenuePanel(env,cid,mid);const bal=await env.DB.prepare('SELECT COALESCE(referral_credit,0) credit FROM users WHERE chat_id=?').bind(String(cid)).first();const amount=Number(bal?.credit||0);if(amount<Number(env.MIN_WITHDRAW||100000))return send(env,cid,`حداقل مبلغ درخواست تسویه ۱۰۰٬۰۰۰ تومان است.\nاعتبار فعلی شما: ${amount.toLocaleString('fa-IR')} تومان`);await state(env,cid,'withdraw_card',{amount});return send(env,cid,`مبلغ قابل تسویه: ${amount.toLocaleString('fa-IR')} تومان\nلطفاً شماره کارت ۱۶ رقمی خود یا ولی قانونی‌تان را با اجازه ایشان ارسال کنید. اطلاعات کارت فقط برای بررسی تسویه به مدیر فرستاده می‌شود:`)}
 
-if(data.startsWith('c:s:')){if(!(await active(env,cid)))return requireSub(env,cid,mid);let [, ,kind,index]=data.split(':'),st=await getState(env,cid),subject=st.payload.subjects?.[Number(index)];if(!subject)return send(env,cid,'فهرست منقضی شده است؛ دوباره انتخاب کنید.');let chapters=await env.DB.prepare('SELECT DISTINCT chapter FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=? ORDER BY chapter').bind(kind,u.grade,u.field||'',subject).all();if(!chapters.results.length){let files=await env.DB.prepare('SELECT * FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=?').bind(kind,u.grade,u.field||'',subject).all();await clearState(env,cid);return sendContent(env,cid,files.results)}const ordered=sortChapters(chapters.results.map(x=>x.chapter));await state(env,cid,'nav_chapter',{kind,subject,chapters:ordered});return edit(env,cid,mid,'فصل موردنظر را انتخاب کنید:',ordered.map((chapter,i)=>[btn('📖 '+chapter,`c:c:${i}`)]))}if(data.startsWith('c:c:')){let st=await getState(env,cid),chapter=st.payload.chapters?.[Number(data.split(':')[2])];if(!chapter)return send(env,cid,'فهرست منقضی شده است.');let files=await env.DB.prepare('SELECT * FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=? AND chapter=?').bind(st.payload.kind,u.grade,u.field||'',st.payload.subject,chapter).all();await clearState(env,cid);return sendContent(env,cid,files.results)}
+if(data.startsWith('c:s:')){if(!(await active(env,cid)))return requireSub(env,cid,mid);let [, ,kind,index]=data.split(':'),st=await getState(env,cid),subject=st.payload.subjects?.[Number(index)];if(!subject)return send(env,cid,'فهرست منقضی شده است؛ دوباره انتخاب کنید.');let chapters=await env.DB.prepare('SELECT chapter,MIN(chapter_order) AS ord FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=? GROUP BY chapter ORDER BY ord,chapter').bind(kind,u.grade,u.field||'',subject).all();if(!chapters.results.length){let files=await env.DB.prepare('SELECT * FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=? ORDER BY display_order,id').bind(kind,u.grade,u.field||'',subject).all();await clearState(env,cid);return sendContent(env,cid,files.results)}const hasCustomOrder=chapters.results.some(x=>Number(x.ord||0)!==0);const ordered=hasCustomOrder?chapters.results.map(x=>x.chapter):sortChapters(chapters.results.map(x=>x.chapter));await state(env,cid,'nav_chapter',{kind,subject,chapters:ordered});return edit(env,cid,mid,'فصل موردنظر را انتخاب کنید:',ordered.map((chapter,i)=>[btn('📖 '+chapter,`c:c:${i}`)]))}if(data.startsWith('c:c:')){let st=await getState(env,cid),chapter=st.payload.chapters?.[Number(data.split(':')[2])];if(!chapter)return send(env,cid,'فهرست منقضی شده است.');let files=await env.DB.prepare('SELECT * FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=? AND chapter=? ORDER BY display_order,id').bind(st.payload.kind,u.grade,u.field||'',st.payload.subject,chapter).all();await clearState(env,cid);return sendContent(env,cid,files.results)}
 if(data.startsWith('t:')){if(!(await active(env,cid)))return requireSub(env,cid,mid);let a=data.slice(2);if(a==='done'){let st=await getState(env,cid);if(!['merge','img2pdf'].includes(st.action)||!st.payload.files?.length)return send(env,cid,'فایلی دریافت نشده است.');await state(env,cid,'processing',st.payload);return runProcessor(env,cid,st.action,st.payload)}if(['merge','img2pdf'].includes(a)){await state(env,cid,a,{files:[]});return inline(env,cid,'فایل‌ها را ارسال کنید؛ پس از پایان، دکمه پردازش را بزنید.',[[btn('✅ اتمام و پردازش','t:done')],[btn('❌ لغو','m:home')]])}if(a==='split'){await state(env,cid,'split_wait');return send(env,cid,'فایل PDF را ارسال کنید.')}if(a==='pdf2img'){await state(env,cid,'pdf2img_wait');return send(env,cid,`فایل PDF را ارسال کنید؛ سقف ${env.MAX_PDF_PAGES||300} صفحه.`)}if(a==='translate'){await state(env,cid,'translate_wait');return send(env,cid,'متن موردنظر برای ترجمه را ارسال کنید.')}}
 if(data.startsWith('a:payok:')||data.startsWith('a:payno:')){
   if(!admin&&!payReviewer)return send(env,cid,'⛔ اجازه بررسی پرداخت را ندارید.');
@@ -278,19 +308,35 @@ async function sendBinaryDocument(env,cid,bytes,filename,caption='فایل آم�
 }
 async function translateAndSend(env,cid,text){
   if(text.length>4500)return send(env,cid,'متن بیش از ۴۵۰۰ نویسه است. لطفاً آن را کوتاه‌تر کنید.');
+  const chunks=[];let rest=String(text).trim();
+  while(rest.length>0){
+    if(rest.length<=1200){chunks.push(rest);break;}
+    let cut=rest.lastIndexOf('\n',1200);if(cut<500)cut=rest.lastIndexOf(' ',1200);if(cut<300)cut=1200;
+    chunks.push(rest.slice(0,cut));rest=rest.slice(cut).trim();
+  }
+  const requestJson=async(url,body,headers={})=>{
+    const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body),signal:AbortSignal.timeout(18000)});
+    const j=await r.json().catch(()=>null);if(!r.ok||!j)throw Error(j?.error||j?.message||`HTTP ${r.status}`);return j;
+  };
+  const translateChunk=async(q)=>{
+    const errors=[];
+    if(env.TRANSLATE_URL){try{const j=await requestJson(env.TRANSLATE_URL,{q,source:'auto',target:'fa',format:'text'});const v=j.translatedText||j.translation||j.translated_text;if(v)return String(v);throw Error('پاسخ سرویس اصلی فاقد متن ترجمه بود');}catch(e){errors.push('custom:'+String(e).slice(0,100));}}
+    if(env.LIBRETRANSLATE_URL){try{const j=await requestJson(env.LIBRETRANSLATE_URL.replace(/\/$/,'')+'/translate',{q,source:'auto',target:'fa',format:'text'},env.LIBRETRANSLATE_API_KEY?{'x-api-key':env.LIBRETRANSLATE_API_KEY}:{});if(j.translatedText)return String(j.translatedText);throw Error('پاسخ LibreTranslate خالی بود');}catch(e){errors.push('libre:'+String(e).slice(0,100));}}
+    try{
+      const url='https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q='+encodeURIComponent(q);
+      const r=await fetch(url,{signal:AbortSignal.timeout(18000),headers:{'accept':'application/json'}});if(!r.ok)throw Error('Google HTTP '+r.status);const j=await r.json();const v=Array.isArray(j?.[0])?j[0].map(x=>x?.[0]||'').join(''):'';if(v.trim())return v;throw Error('Google پاسخ ترجمه خالی داد');
+    }catch(e){errors.push('google:'+String(e).slice(0,100));}
+    try{
+      const url='https://api.mymemory.translated.net/get?q='+encodeURIComponent(q)+'&langpair=autodetect%7Cfa';
+      const r=await fetch(url,{signal:AbortSignal.timeout(18000)});const j=await r.json().catch(()=>null);if(r.ok&&j?.responseStatus===200&&j.responseData?.translatedText)return String(j.responseData.translatedText);throw Error(j?.responseDetails||'MyMemory پاسخ معتبر نداد');
+    }catch(e){errors.push('mymemory:'+String(e).slice(0,100));}
+    throw Error(errors.join(' | ')||'همه سرویس‌های ترجمه ناموفق بودند');
+  };
   try{
-    let result='';
-    if(env.TRANSLATE_URL){
-      const r=await fetch(env.TRANSLATE_URL,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({q:text,source:'auto',target:'fa',format:'text'}),signal:AbortSignal.timeout(15000)});
-      const j=await r.json();if(!r.ok)throw Error(j.error||'خطای سرویس ترجمه');result=j.translatedText||j.translation||'';
-    }else{
-      const url='https://api.mymemory.translated.net/get?q='+encodeURIComponent(text)+'&langpair=autodetect|fa';
-      const r=await fetch(url,{signal:AbortSignal.timeout(15000)});const j=await r.json();if(!r.ok||j.responseStatus!==200)throw Error(j.responseDetails||'سرویس ترجمه پاسخ نداد');result=j.responseData?.translatedText||'';
-    }
-    if(!result)throw Error('ترجمه خالی دریافت شد');
-    await log(env,cid,'translation_completed',`${text.length} chars`);
-    return send(env,cid,'🌐 ترجمه:\n\n'+result);
-  }catch(e){await log(env,cid,'translation_error',String(e),'error');return send(env,cid,'⚠️ سرویس ترجمه فعلاً پاسخ‌گو نیست. کمی بعد دوباره تلاش کنید.');}
+    const out=[];for(const chunk of chunks)out.push(await translateChunk(chunk));
+    const result=out.join('\n');await log(env,cid,'translation_completed',`${text.length} chars; chunks=${chunks.length}`);
+    return send(env,cid,'🌐 ترجمه فارسی:\n\n'+result);
+  }catch(e){await log(env,cid,'translation_error',String(e),'error');return send(env,cid,'⚠️ ترجمه انجام نشد. خطا در سرویس‌های ترجمه ثبت شد؛ لطفاً کمی بعد دوباره تلاش کنید.');}
 }
 async function runProcessor(env,cid,action,payload){
   if(!(await active(env,cid)))return requireSub(env,cid);
@@ -327,7 +373,7 @@ async function runProcessor(env,cid,action,payload){
     await sendBinaryDocument(env,cid,output,filename,caption);await log(env,cid,'file_processed',action);await clearState(env,cid);
   }catch(e){await log(env,cid,'processor_error',String(e),'error');await send(env,cid,'⚠️ پردازش فایل انجام نشد: '+String(e).slice(0,250));await clearState(env,cid)}
 }
-async function handleMessage(env,m){let cid=m.chat?.id;if(!cid)return;let txt=(m.text||'').trim();log(env,cid,'message',txt.slice(0,300));let stP=getState(env,cid);let u=await user(env,cid);if(!u){await env.DB.prepare('INSERT INTO users(chat_id,first_name,username,created_at,last_seen) VALUES(?,?,?,?,?)').bind(String(cid),m.from?.first_name||'',m.from?.username||'',now(),now()).run();u=await user(env,cid)}else bg(env,env.DB.prepare('UPDATE users SET first_name=?,username=?,last_seen=? WHERE chat_id=?').bind(m.from?.first_name||u.first_name,m.from?.username||u.username,now(),String(cid)).run());if(u?.is_blocked)return send(env,cid,'⛔ دسترسی حساب شما محدود شده است.');if(txt.startsWith('/start')){let ref=txt.split('ref_')[1];if(ref&&ref!==String(cid)){await env.DB.prepare('INSERT OR IGNORE INTO referrals(inviter_id,invitee_id,created_at) VALUES(?,?,?)').bind(ref,String(cid),now()).run();await env.DB.prepare('UPDATE users SET referrer_id=? WHERE chat_id=? AND referrer_id IS NULL').bind(ref,String(cid)).run()}return authenticated(u)?menu(env,cid):start(env,cid)}if(txt==='/admin'&&await isAdmin(env,cid))return adminMenu(env,cid);if(txt==='🏠 منوی اصلی'||txt==='/menu'){await clearState(env,cid);return menu(env,cid);}let st=await stP,p=st.payload;if(!authenticated(u)&&!st.action)return start(env,cid);
+async function handleMessage(env,m){let cid=m.chat?.id;if(!cid)return;let txt=(m.text||'').trim();log(env,cid,'message',txt.slice(0,300));let stP=getState(env,cid);let u=await user(env,cid);if(!u){await env.DB.prepare('INSERT INTO users(chat_id,first_name,username,created_at,last_seen) VALUES(?,?,?,?,?)').bind(String(cid),m.from?.first_name||'',m.from?.username||'',now(),now()).run();u=await user(env,cid)}else bg(env,env.DB.prepare('UPDATE users SET first_name=?,username=?,last_seen=? WHERE chat_id=?').bind(m.from?.first_name||u.first_name,m.from?.username||u.username,now(),String(cid)).run());if(u?.is_blocked)return send(env,cid,'⛔ دسترسی حساب شما محدود شده است.');if(txt.startsWith('/start')){let ref=txt.split('ref_')[1]?.trim();if(ref){let inviter=await env.DB.prepare('SELECT chat_id FROM users WHERE referral_code=? OR chat_id=? LIMIT 1').bind(ref,ref).first();const inviterId=String(inviter?.chat_id||'');if(inviterId&&inviterId!==String(cid)){await env.DB.prepare('INSERT OR IGNORE INTO referrals(inviter_id,invitee_id,created_at) VALUES(?,?,?)').bind(inviterId,String(cid),now()).run();await env.DB.prepare('UPDATE users SET referrer_id=? WHERE chat_id=? AND referrer_id IS NULL').bind(inviterId,String(cid)).run()}}return authenticated(u)?menu(env,cid):start(env,cid)}if(txt==='/admin'&&await isAdmin(env,cid))return adminMenu(env,cid);if(txt==='🏠 منوی اصلی'||txt==='/menu'){await clearState(env,cid);return menu(env,cid);}let st=await stP,p=st.payload;if(!authenticated(u)&&!st.action)return start(env,cid);
 if(st.action==='withdraw_card'&&txt){
   const card=txt.replace(/[\s-]/g,'');
   if(!/^\d{16}$/.test(card))return send(env,cid,'شماره کارت باید ۱۶ رقم باشد. دوباره ارسال کنید:');
@@ -375,6 +421,45 @@ async function adminApi(req,env,url){
   if(!env.ADMIN_DASHBOARD_KEY||req.headers.get('X-Admin-Key')!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
   const path=url.pathname.split('/').pop(),q='%'+(url.searchParams.get('q')||'').slice(0,80)+'%';
   if(path==='stats')return json(await stats(env));
+  if(path==='motivations'&&req.method==='GET'){
+    const r=await env.DB.prepare('SELECT id,text,display_order,created_at FROM motivations ORDER BY display_order,id').all();
+    return json({items:r.results});
+  }
+  if(path==='motivations'&&req.method==='POST'){
+    let body;try{body=await req.json()}catch{return json({error:'درخواست نامعتبر'},400)}
+    const action=String(body.action||''),id=Number(body.id||0),textValue=String(body.text||'').trim(),ord=Number(body.display_order??0);
+    if(!Number.isInteger(ord)||ord<0||ord>1000000)return json({error:'ترتیب پیام باید عدد صحیح بین صفر تا یک میلیون باشد.'},400);
+    if(action==='create'){
+      if(!textValue||textValue.length>1000)return json({error:'متن پیام باید بین ۱ تا ۱۰۰۰ نویسه باشد.'},400);
+      await env.DB.prepare('INSERT INTO motivations(text,created_at,display_order) VALUES(?,?,?)').bind(textValue,now(),ord).run();
+    }else if(action==='update'){
+      if(!Number.isSafeInteger(id)||id<=0||!textValue||textValue.length>1000)return json({error:'شناسه یا متن پیام معتبر نیست.'},400);
+      await env.DB.prepare('UPDATE motivations SET text=?,display_order=? WHERE id=?').bind(textValue,ord,id).run();
+    }else if(action==='delete'){
+      if(!Number.isSafeInteger(id)||id<=0)return json({error:'شناسه پیام معتبر نیست.'},400);
+      await env.DB.prepare('DELETE FROM motivations WHERE id=?').bind(id).run();
+    }else return json({error:'عملیات پیام انگیزشی نامعتبر است.'},400);
+    await log(env,null,'motivation_admin_change',action);
+    return json({ok:true});
+  }
+  if(path==='content-order'&&req.method==='POST'){
+    let body;try{body=await req.json()}catch{return json({error:'درخواست نامعتبر'},400)}
+    const scope=String(body.scope||'file'),id=Number(body.id||0),order=Number(body.display_order);
+    if(!Number.isFinite(order)||order<0||order>1000000)return json({error:'ترتیب باید عددی بین صفر تا یک میلیون باشد.'},400);
+    let r;
+    if(scope==='file'){
+      if(!Number.isSafeInteger(id)||id<=0)return json({error:'شناسه محتوا معتبر نیست.'},400);
+      r=await env.DB.prepare('UPDATE notes SET display_order=? WHERE id=?').bind(Math.floor(order),id).run();
+    }else if(scope==='subject'||scope==='chapter'){
+      const kind=String(body.kind||''),grade=String(body.grade||''),field=String(body.field||''),subject=String(body.subject||''),chapter=String(body.chapter||'');
+      if(!['note','sample'].includes(kind)||!GRADES.includes(grade)||!subject)return json({error:'مشخصات دسته محتوا ناقص است.'},400);
+      if(scope==='subject')r=await env.DB.prepare('UPDATE notes SET subject_order=? WHERE kind=? AND grade=? AND field=? AND subject=?').bind(Math.floor(order),kind,grade,field,subject).run();
+      else {if(!chapter)return json({error:'نام فصل مشخص نشده است.'},400);r=await env.DB.prepare('UPDATE notes SET chapter_order=? WHERE kind=? AND grade=? AND field=? AND subject=? AND chapter=?').bind(Math.floor(order),kind,grade,field,subject,chapter).run();}
+    }else return json({error:'نوع ترتیب نامعتبر است.'},400);
+    if(!(r.meta?.changes>0))return json({error:'محتوا پیدا نشد.'},404);
+    await log(env,null,'content_order_changed',`scope=${scope}; id=${id}; order=${Math.floor(order)}`);
+    return json({ok:true,updated:r.meta.changes});
+  }
   if(path==='user-action'&&req.method==='POST'){
     let body;try{body=await req.json()}catch{return json({error:'درخواست نامعتبر'},400)}
     const id=String(body.chat_id||'');if(!id)return json({error:'شناسه کاربر الزامی است.'},400);
@@ -418,11 +503,13 @@ async function adminApi(req,env,url){
     if(!p?.receipt_file_id)return json({error:'فیشی برای این پرداخت ثبت نشده است.'},404);
     try{const bytes=await getSoroushFile(env,p.receipt_file_id);const type=p.receipt_type==='document'?'application/pdf':'image/jpeg';return new Response(bytes,{headers:{'content-type':type,'content-disposition':'inline','cache-control':'no-store'}})}catch(e){return json({error:'دریافت فیش از سروش ناموفق بود: '+String(e).slice(0,160)},502)}
   }
-  if(path==='export-users'||path==='export-activity'){
+  if(path==='export-users'||path==='export-activity'||path==='export-payments'){
     const rows=path==='export-users'
       ?(await env.DB.prepare("SELECT u.chat_id,u.first_name,u.username,u.user_type,u.grade,u.field,u.referral_credit,u.created_at,u.last_seen,s.expires_at,s.is_active FROM users u LEFT JOIN subscriptions s USING(chat_id) ORDER BY u.created_at DESC").all()).results
+      :path==='export-payments'
+      ?(await env.DB.prepare("SELECT id,chat_id,amount,status,gateway,payment_ref,tracking_code,transaction_id,created_at,reviewed_at,bale_chat_id FROM payments ORDER BY id DESC").all()).results
       :(await env.DB.prepare("SELECT id,created_at,chat_id,event,detail,severity FROM activity_log ORDER BY id DESC").all()).results;
-    const cols=path==='export-users'?['chat_id','first_name','username','user_type','grade','field','referral_credit','created_at','last_seen','expires_at','is_active']:['id','created_at','chat_id','event','detail','severity'];
+    const cols=path==='export-users'?['chat_id','first_name','username','user_type','grade','field','referral_credit','created_at','last_seen','expires_at','is_active']:path==='export-payments'?['id','chat_id','amount','status','gateway','payment_ref','tracking_code','transaction_id','created_at','reviewed_at','bale_chat_id']:['id','created_at','chat_id','event','detail','severity'];
     const csv=[cols.join(','),...rows.map(r=>cols.map(k=>'"'+String(r[k]??'').replace(/"/g,'""')+'"').join(','))].join('\r\n');
     return new Response('\ufeff'+csv,{headers:{'content-type':'text/csv; charset=utf-8','content-disposition':`attachment; filename="${path}.csv"`,'cache-control':'no-store'}});
   }
@@ -434,11 +521,11 @@ async function adminApi(req,env,url){
     let r=await env.DB.prepare('SELECT u.chat_id,u.first_name,u.username,u.user_type,u.grade,u.field,s.expires_at,u.last_seen,COALESCE(u.referral_credit,0) referral_credit,s.is_active FROM users u LEFT JOIN subscriptions s USING(chat_id) WHERE u.chat_id LIKE ? OR u.first_name LIKE ? OR u.username LIKE ? ORDER BY u.created_at DESC LIMIT 200').bind(q,q,q).all();
     rows=r.results.map(x=>[x.chat_id,x.first_name,x.username,x.user_type,x.grade,x.field,x.expires_at||'—',x.last_seen||'—',x.referral_credit,x.is_active? 'فعال':'غیرفعال']);
   }else if(path==='payments'){
-    let r=await env.DB.prepare('SELECT id,chat_id,amount,status,created_at,gateway,payment_ref FROM payments WHERE chat_id LIKE ? OR status LIKE ? ORDER BY id DESC LIMIT 200').bind(q,q).all();
-    rows=r.results.map(x=>[x.id,x.chat_id,x.amount,x.status,x.created_at,x.gateway,x.payment_ref||'']);
+    let r=await env.DB.prepare('SELECT id,chat_id,amount,status,created_at,gateway,payment_ref,tracking_code,transaction_id,bale_chat_id FROM payments WHERE chat_id LIKE ? OR status LIKE ? OR tracking_code LIKE ? OR transaction_id LIKE ? ORDER BY id DESC LIMIT 200').bind(q,q,q,q).all();
+    rows=r.results.map(x=>[x.id,x.chat_id,x.amount,x.status,x.created_at,x.gateway,x.payment_ref||'',x.tracking_code||'',x.transaction_id||'',x.bale_chat_id||'']);
   }else if(path==='notes'){
-    let r=await env.DB.prepare('SELECT id,title,kind,grade,subject,chapter,created_at FROM notes WHERE title LIKE ? OR subject LIKE ? OR chapter LIKE ? ORDER BY id DESC LIMIT 200').bind(q,q,q).all();
-    rows=r.results.map(x=>[x.id,x.title,x.kind,x.grade,x.subject,x.chapter,x.created_at]);
+    let r=await env.DB.prepare('SELECT id,title,kind,grade,subject,chapter,created_at,display_order,subject_order,chapter_order FROM notes WHERE title LIKE ? OR subject LIKE ? OR chapter LIKE ? ORDER BY display_order,id DESC LIMIT 200').bind(q,q,q).all();
+    rows=r.results.map(x=>[x.id,x.title,x.kind,x.grade,x.subject,x.chapter,x.created_at,x.display_order,x.subject_order,x.chapter_order]);
   }else return json({error:'مسیر نامعتبر'},404);
   return json({items:rows});
 }
@@ -491,7 +578,8 @@ async function tick(env){
   const users=await env.DB.prepare("SELECT u.chat_id FROM users u WHERE u.is_approved=1 AND u.is_blocked=0 AND NOT EXISTS(SELECT 1 FROM daily_sends d WHERE d.chat_id=u.chat_id AND d.send_date=? AND d.kind='morning') LIMIT ?").bind(today,n).all();
   if(!users.results.length)return;
   const mot=await env.DB.prepare('SELECT text FROM daily_motivation_content WHERE send_date=?').bind(today).first();
-  const text='🌱 پیام انگیزشی امروز\n\n'+(mot?.text||'🌱 هر روز فرصتی تازه برای پیشرفت است.');
+  const fallbackMot=await env.DB.prepare('SELECT text FROM motivations ORDER BY display_order,id LIMIT 1').first();
+  const text='🌱 پیام انگیزشی امروز\n\n'+(mot?.text||fallbackMot?.text||'هر روز فرصتی تازه برای پیشرفت است.');
   const sent=await Promise.all(users.results.map(async u=>({chat_id:u.chat_id,result:await send(env,u.chat_id,text)})));
   const successful=sent.filter(x=>x.result?.ok);
   if(successful.length)await env.DB.batch(successful.map(u=>env.DB.prepare("INSERT OR IGNORE INTO daily_sends(chat_id,send_date,kind) VALUES(?,?,'morning')").bind(u.chat_id,today)));
