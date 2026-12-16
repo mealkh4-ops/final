@@ -12,10 +12,16 @@
 <div id="msg" class="muted" style="margin-top:12px">برای مشاهده اطلاعات، کلید مدیر را وارد کنید.</div>
 <section id="app" class="hidden"><div class="grid" id="stats"></div>
 <div class="tabs">
-<button class="active" onclick="tab('activity',this)">فعالیت‌ها</button><button onclick="tab('users',this)">کاربران</button><button onclick="tab('payments',this)">پرداخت‌ها و کد پیگیری</button><button onclick="tab('notes',this)">محتوا و ترتیب نمایش</button><button onclick="tab('motivations',this)">پیام‌های انگیزشی</button>
+<button class="active" onclick="tab('activity',this)">فعالیت‌ها</button><button onclick="tab('users',this)">کاربران</button><button onclick="tab('payments',this)">پرداخت‌ها و کد پیگیری</button><button onclick="tab('notes',this)">محتوا و ترتیب نمایش</button><button onclick="tab('motivations',this)">پیام‌های انگیزشی</button><button onclick="tab('questions',this)">بانک سؤالات</button>
 </div>
 <div class="toolbar"><input id="q" placeholder="جست‌وجو با شناسه، نام، کد پیگیری"><button onclick="loadData()">جست‌وجو / تازه‌سازی</button><button id="addMotivation" class="good hidden" onclick="addMotivation()">افزودن پیام انگیزشی</button><button onclick="exportCsv('users')">خروجی کاربران CSV</button><button onclick="exportCsv('activity')">خروجی فعالیت‌ها CSV</button><button onclick="exportCsv('payments')">خروجی پرداخت‌ها CSV</button></div>
-<div class="panel"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
+<div id="questionsPanel" class="card hidden" style="margin-bottom:14px">
+<h3 style="margin-top:0">مدیریت بانک سؤالات</h3>
+<p class="muted">فایل Excel با پسوند XLSX یا فایل CSV را بارگذاری کنید. قبل از ثبت، تمام ردیف‌ها اعتبارسنجی می‌شوند؛ اگر حتی یک ردیف خطا داشته باشد، هیچ سؤالی ثبت نخواهد شد.</p>
+<div class="toolbar"><a href="/question-bank-template.xlsx" download><button type="button">دانلود نمونه فایل Excel</button></a><input id="questionFile" type="file" accept=".xlsx,.xls,.csv"><button class="good" onclick="uploadQuestions()">بارگذاری و ثبت سؤال‌ها</button></div>
+<div id="questionResult" class="muted"></div><div id="questionCount" class="muted" style="margin:10px 0"></div>
+</div>
+<div class="panel" id="dataPanel"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
 </section></div>
 <script>
 let token='',current='activity',motivationRows=[],noteRows=[];
@@ -32,10 +38,31 @@ async function setGroupOrder(scope,index){let x=noteRows[index];if(!x)return;let
 async function addMotivation(){let text=prompt('متن پیام انگیزشی را وارد کنید:');if(text===null)return;let order=prompt('ترتیب نمایش (عدد کمتر زودتر):','0');if(order===null)return;try{await api('motivations',{method:'POST',body:JSON.stringify({action:'create',text,display_order:Number(order)})});await loadData()}catch(e){alert(e.message)}}
 async function editMotivation(id){let x=motivationRows.find(v=>Number(v.id)===Number(id));if(!x)return;let text=prompt('ویرایش متن پیام:',x.text);if(text===null)return;let order=prompt('ترتیب نمایش:',x.display_order);if(order===null)return;try{await api('motivations',{method:'POST',body:JSON.stringify({action:'update',id,text,display_order:Number(order)})});await loadData()}catch(e){alert(e.message)}}
 async function deleteMotivation(id){if(!confirm('این پیام انگیزشی حذف شود؟'))return;try{await api('motivations',{method:'POST',body:JSON.stringify({action:'delete',id})});await loadData()}catch(e){alert(e.message)}}
+async function uploadQuestions(){
+ const input=document.getElementById('questionFile'),result=document.getElementById('questionResult'),file=input.files?.[0];
+ if(!file){alert('ابتدا فایل Excel یا CSV را انتخاب کنید.');return;}
+ if(file.size>5*1024*1024){alert('حجم فایل نباید بیشتر از ۵ مگابایت باشد.');return;}
+ const form=new FormData();form.append('file',file);
+ result.textContent='در حال بررسی و ثبت فایل...';
+ try{const r=await fetch('/admin/api/questions-import',{method:'POST',headers:{'X-Admin-Key':token},body:form});const j=await r.json().catch(()=>({}));
+  if(!r.ok){let detail=j.error||'بارگذاری ناموفق بود.';if(j.invalid_rows?.length)detail+='\n'+j.invalid_rows.map(x=>'ردیف '+x.row+': '+x.errors.join('، ')).join('\n');if(j.invalid_count>40)detail+='\n... و '+(j.invalid_count-40)+' ردیف خطای دیگر';throw Error(detail);}
+  result.textContent='با موفقیت '+Number(j.inserted).toLocaleString('fa-IR')+' سؤال ثبت شد.';result.className='good';input.value='';await loadQuestions();
+ }catch(e){result.textContent=e.message;result.className='err';}
+}
+async function loadQuestions(){
+ const q=encodeURIComponent(document.getElementById('q').value),data=await api('questions?q='+q);
+ document.getElementById('questionCount').textContent='تعداد کل سؤال‌های بانک: '+Number(data.total||0).toLocaleString('fa-IR');
+ const cols=['شناسه','پایه','درس','فصل','بخش','دشواری','متن سؤال','گزینه صحیح','تاریخ ثبت','عملیات'];
+ document.getElementById('thead').innerHTML='<tr>'+cols.map(x=>'<th>'+x+'</th>').join('')+'</tr>';
+ document.getElementById('tbody').innerHTML=(data.items||[]).map(x=>'<tr>'+[x.id,x.grade,x.subject,x.chapter,x.section,x.difficulty,x.question,x.correct_option,x.created_at].map((v,i)=>`<td class="${i===6?'wide':''}">${esc(v)}</td>`).join('')+`<td><button class="small danger" onclick="deleteQuestion(${Number(x.id)})">حذف</button></td></tr>`).join('')||'<tr><td colspan="10">سؤالی پیدا نشد.</td></tr>';
+}
+async function deleteQuestion(id){if(!confirm('این سؤال از بانک حذف شود؟'))return;try{await fetch('/admin/api/questions?id='+encodeURIComponent(id),{method:'DELETE',headers:{'X-Admin-Key':token}}).then(async r=>{let j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||'حذف ناموفق بود')});await loadQuestions()}catch(e){alert(e.message)}}
 async function loadData(){let msg=document.getElementById('msg');try{
  let s=await api('stats');document.getElementById('app').classList.remove('hidden');msg.textContent='آخرین بروزرسانی: '+new Date().toLocaleString('fa-IR');
  document.getElementById('stats').innerHTML=Object.entries({'کل کاربران':s.users,'کاربران جدید امروز':s.new_today,'اشتراک فعال':s.active_subscriptions,'اشتراک منقضی/غیرفعال':s.inactive_subscriptions,'پرداخت در انتظار':s.pending_payments,'فایل‌های آموزشی':s.notes,'رویدادهای ثبت‌شده':s.activities}).map(([k,v])=>`<div class="card"><div class="muted">${k}</div><div class="num">${Number(v||0).toLocaleString('fa-IR')}</div></div>`).join('');
  let q=encodeURIComponent(document.getElementById('q').value),data;
+ document.getElementById('questionsPanel').classList.toggle('hidden',current!=='questions');document.getElementById('dataPanel').classList.toggle('hidden',current==='questions');
+ if(current==='questions'){document.getElementById('addMotivation').classList.add('hidden');await loadQuestions();return;}
  if(current==='motivations'){data=await api('motivations');motivationRows=data.items||[];document.getElementById('addMotivation').classList.remove('hidden')}
  else{data=await api(current+'?q='+q);document.getElementById('addMotivation').classList.add('hidden');if(current==='notes')noteRows=data.items||[]}
  let cols={activity:['زمان','شناسه کاربر','رویداد','جزئیات','سطح'],users:['شناسه','نام','نام کاربری','نوع','پایه','رشته','انقضای اشتراک','آخرین فعالیت','اعتبار (تومان)','وضعیت اشتراک','عملیات'],payments:['شناسه','کاربر','مبلغ (تومان)','وضعیت','تاریخ','درگاه','شناسه سفارش','کد پیگیری','شناسه تراکنش بله','شناسه کاربر بله','عملیات'],notes:['شناسه','عنوان','نوع','پایه','درس','فصل','تاریخ','ترتیب فایل','ترتیب درس','ترتیب فصل','عملیات'],motivations:['شناسه','متن پیام','ترتیب','تاریخ ثبت','عملیات']}[current];

@@ -1,5 +1,6 @@
 import { PDFDocument } from 'pdf-lib';
 import JSZip from 'jszip';
+import * as XLSX from 'xlsx';
 const TEHRAN='Asia/Tehran';
 const GRADES=['هفتم','هشتم','نهم'];
 const sortChapters=items=>items.sort((a,b)=>{const norm=v=>String(v).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d));return norm(a).localeCompare(norm(b),'fa',{numeric:true,sensitivity:'base'});});
@@ -417,9 +418,70 @@ if(st.action==='split_wait'&&m.document){
 }if(st.action==='translate_wait'&&txt){if(!(await active(env,cid)))return requireSub(env,cid);await clearState(env,cid);return translateAndSend(env,cid,txt)}if(txt)return send(env,cid,'برای استفاده از همیار، از دکمه‌های منو استفاده کنید.');if(m.document||m.photo)return send(env,cid,'ابتدا ابزار مربوط را از منو انتخاب کنید.')}
 async function stats(env){let q=async sql=>(await env.DB.prepare(sql).first())?.n||0;return {users:await q('SELECT COUNT(*) n FROM users'),new_today:await env.DB.prepare("SELECT COUNT(*) n FROM users WHERE date(created_at,'+3 hours','+30 minutes')=?").bind(faDate(new Date())).first().then(x=>x?.n||0),active_subscriptions:await q("SELECT COUNT(*) n FROM subscriptions WHERE is_active=1 AND julianday(expires_at)>julianday('now')"),inactive_subscriptions:await q("SELECT COUNT(*) n FROM users u LEFT JOIN subscriptions s USING(chat_id) WHERE s.chat_id IS NULL OR s.is_active=0 OR julianday(s.expires_at)<=julianday('now')"),pending_payments:await q("SELECT COUNT(*) n FROM payments WHERE status='pending'"),notes:await q('SELECT COUNT(*) n FROM notes'),activities:await q('SELECT COUNT(*) n FROM activity_log')}}
 
+function normalizeQuestionHeader(value){
+  return String(value??'').trim().toLowerCase().replace(/[يى]/g,'ی').replace(/ك/g,'ک').replace(/[\s‌_\-]+/g,'').replace(/[()（）]/g,'');
+}
+const QUESTION_HEADERS={
+  grade:['پایه','پايه','grade'],subject:['درس','موضوع','subject'],chapter:['فصل','chapter'],section:['بخش','مبحث','section'],
+  difficulty:['سطحدشواری','دشواری','difficulty'],question:['سؤال','سوال','متن سؤال','متن سوال','question'],
+  option1:['گزینه۱','گزینه1','گزينه۱','گزينه1','option1'],option2:['گزینه۲','گزینه2','گزينه۲','گزينه2','option2'],
+  option3:['گزینه۳','گزینه3','گزينه۳','گزينه3','option3'],option4:['گزینه۴','گزینه4','گزينه۴','گزينه4','option4'],
+  correct_option:['گزینهصحیح','گزینهدرست','پاسخصحیح','گزینهصحیح(شماره)','correctoption','answer'],
+  explanation:['توضیحصاسخ','توضیحپاسخ','پاسختشریحی','explanation']
+};
+function questionColumnMap(headers){
+  const normalized=headers.map(normalizeQuestionHeader),map={};
+  for(const [key,aliases] of Object.entries(QUESTION_HEADERS)){
+    const choices=aliases.map(normalizeQuestionHeader);map[key]=normalized.findIndex(x=>choices.includes(x));
+  }
+  return map;
+}
+function cleanQuestionCell(v){return String(v??'').replace(/\u00a0/g,' ').trim();}
+async function importQuestionFile(req,env){
+  let form;try{form=await req.formData()}catch{return json({error:'فرم بارگذاری فایل قابل خواندن نیست.'},400)}
+  const file=form.get('file');if(!file||typeof file.arrayBuffer!=='function')return json({error:'فایل Excel یا CSV انتخاب نشده است.'},400);
+  const name=String(file.name||'').toLowerCase();if(!/\.(xlsx|xls|csv)$/.test(name))return json({error:'فقط فایل‌های XLSX، XLS یا CSV پذیرفته می‌شوند.'},400);
+  if(file.size>5*1024*1024)return json({error:'حجم فایل نباید بیشتر از ۵ مگابایت باشد.'},413);
+  let workbook;try{workbook=XLSX.read(await file.arrayBuffer(),{type:'array',cellDates:false});}catch(e){return json({error:'ساختار فایل قابل خواندن نیست: '+String(e.message||e).slice(0,160)},400)}
+  const first=workbook.SheetNames?.[0],sheet=first&&workbook.Sheets[first];if(!sheet)return json({error:'برگه‌ای در فایل پیدا نشد.'},400);
+  const rows=XLSX.utils.sheet_to_json(sheet,{header:1,defval:'',raw:false,blankrows:false});if(rows.length<2)return json({error:'فایل فقط سرستون دارد و هیچ سؤالی در آن نیست.'},400);
+  const map=questionColumnMap(rows[0]);const required=['grade','subject','chapter','section','difficulty','question','option1','option2','option3','option4','correct_option'];
+  const missing=required.filter(k=>map[k]<0);if(missing.length)return json({error:'ستون‌های الزامی پیدا نشد: '+missing.map(k=>({grade:'پایه',subject:'درس',chapter:'فصل',section:'بخش',difficulty:'سطح دشواری',question:'سؤال',option1:'گزینه ۱',option2:'گزینه ۲',option3:'گزینه ۳',option4:'گزینه ۴',correct_option:'گزینه صحیح'}[k])).join('، ')},400);
+  const out=[],errors=[];const difficultyMap={'آسان':'آسان','ساده':'آسان','easy':'آسان','متوسط':'متوسط','medium':'متوسط','معمولی':'متوسط','سخت':'سخت','دشوار':'سخت','hard':'سخت'};
+  const digitMap={'۰':'0','۱':'1','۲':'2','۳':'3','۴':'4','۵':'5','۶':'6','۷':'7','۸':'8','۹':'9','٠':'0','١':'1','٢':'2','٣':'3','٤':'4','٥':'5','٦':'6','٧':'7','٨':'8','٩':'9'};
+  for(let i=1;i<rows.length;i++){
+    const row=rows[i]||[];if(!row.some(v=>cleanQuestionCell(v)))continue;
+    const get=k=>map[k]>=0?cleanQuestionCell(row[map[k]]):'';
+    const d=difficultyMap[get('difficulty').toLowerCase()];const correct=Number(get('correct_option').replace(/[۰-۹٠-٩]/g,x=>digitMap[x]));
+    const item={grade:get('grade'),subject:get('subject'),chapter:get('chapter'),section:get('section'),difficulty:d,question:get('question'),option1:get('option1'),option2:get('option2'),option3:get('option3'),option4:get('option4'),correct_option:correct,explanation:get('explanation')};
+    const bad=[];for(const k of required){if(!String(item[k]??'').trim())bad.push(({grade:'پایه',subject:'درس',chapter:'فصل',section:'بخش',difficulty:'سطح دشواری',question:'سؤال',option1:'گزینه ۱',option2:'گزینه ۲',option3:'گزینه ۳',option4:'گزینه ۴',correct_option:'گزینه صحیح'})[k]);}
+    if(!d)bad.push('سطح دشواری (آسان/متوسط/سخت)');if(!Number.isInteger(correct)||correct<1||correct>4)bad.push('گزینه صحیح باید عدد ۱ تا ۴ باشد');
+    if(item.grade.length>30||item.subject.length>100||item.chapter.length>120||item.section.length>120||item.question.length>10000||item.explanation.length>10000||[item.option1,item.option2,item.option3,item.option4].some(x=>x.length>3000))bad.push('طول یکی از فیلدها بیش از حد مجاز است');
+    if(bad.length){errors.push({row:i+1,errors:[...new Set(bad)]});continue;}out.push(item);
+    if(out.length>5000)return json({error:'حداکثر ۵۰۰۰ سؤال در هر بار بارگذاری مجاز است.'},413);
+  }
+  if(errors.length)return json({error:`فایل ${errors.length} ردیف نامعتبر دارد؛ هیچ سؤالی ثبت نشد.`,invalid_rows:errors.slice(0,40),invalid_count:errors.length},422);
+  if(!out.length)return json({error:'هیچ ردیف سؤال معتبری در فایل پیدا نشد.'},400);
+  const created=now();
+  try{for(let i=0;i<out.length;i+=50){const batch=out.slice(i,i+50).map(x=>env.DB.prepare('INSERT INTO quiz_questions(grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(x.grade,x.subject,x.chapter,x.section,x.difficulty,x.question,x.option1,x.option2,x.option3,x.option4,x.correct_option,x.explanation,created));await env.DB.batch(batch);}}
+  catch(e){return json({error:'ذخیره سؤال‌ها در دیتابیس ناموفق بود: '+String(e.message||e).slice(0,180)},500)}
+  await log(env,null,'question_bank_import',`file=${String(file.name||'')}; rows=${out.length}`);
+  return json({ok:true,inserted:out.length});
+}
 async function adminApi(req,env,url){
   if(!env.ADMIN_DASHBOARD_KEY||req.headers.get('X-Admin-Key')!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
   const path=url.pathname.split('/').pop(),q='%'+(url.searchParams.get('q')||'').slice(0,80)+'%';
+  if(path==='question-bank-template'&&req.method==='GET')return new Response(null,{status:302,headers:{location:'/question-bank-template.xlsx'}});
+  if(path==='questions-import'&&req.method==='POST')return importQuestionFile(req,env);
+  if(path==='questions'&&req.method==='GET'){
+    const r=await env.DB.prepare("SELECT id,grade,subject,chapter,section,difficulty,question,correct_option,created_at FROM quiz_questions WHERE grade LIKE ? OR subject LIKE ? OR chapter LIKE ? OR section LIKE ? OR question LIKE ? ORDER BY id DESC LIMIT 200").bind(q,q,q,q,q).all();
+    const count=await env.DB.prepare('SELECT COUNT(*) AS n FROM quiz_questions').first();return json({items:r.results,total:count?.n||0});
+  }
+  if(path==='questions'&&req.method==='DELETE'){
+    const id=Number(url.searchParams.get('id'));if(!Number.isSafeInteger(id)||id<=0)return json({error:'شناسه سؤال نامعتبر است.'},400);
+    const r=await env.DB.prepare('DELETE FROM quiz_questions WHERE id=?').bind(id).run();if(!(r.meta?.changes>0))return json({error:'سؤال پیدا نشد.'},404);
+    await log(env,null,'question_deleted',String(id));return json({ok:true});
+  }
   if(path==='stats')return json(await stats(env));
   if(path==='motivations'&&req.method==='GET'){
     const r=await env.DB.prepare('SELECT id,text,display_order,created_at FROM motivations ORDER BY display_order,id').all();
