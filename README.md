@@ -195,3 +195,19 @@ npx.cmd wrangler deploy
 ### نکته ترجمه
 
 ترجمه ابتدا از `TRANSLATE_URL` در صورت تنظیم استفاده می‌کند، سپس `LIBRETRANSLATE_URL` (و در صورت نیاز `LIBRETRANSLATE_API_KEY`)، سپس Google Translate endpoint و در پایان MyMemory. اگر سرویس اختصاصی ندارید، این دو متغیر را خالی بگذارید تا مسیرهای جایگزین امتحان شوند.
+
+## تغییرات نقش‌ها و آزمون/تسویه - مهاجرت 0008
+برای نسخه‌ای که نقش‌های دانش‌آموز، معلم و کاربر آزاد، خرید پایه اضافه، سهمیه آزمون روزانه و مدیریت فیش تسویه را فعال می‌کند، ابتدا D1 را به‌روز کنید:
+
+```powershell
+npx.cmd wrangler d1 migrations apply hamyar-db --remote
+```
+
+سپس وابستگی‌ها را نصب و Worker را منتشر کنید:
+
+```powershell
+npm.cmd install
+npx.cmd wrangler deploy
+```
+
+جزئیات تغییرات و قیمت‌ها در `PATCH_NOTES_FA.md` آمده است.
