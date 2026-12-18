@@ -640,13 +640,22 @@ function renderBareTexInText(value){
  var known=/\\(?:frac|dfrac|tfrac|sqrt|times|cdot|div|pm|mp|leq|le|geq|ge|neq|ne|approx|pi|theta|alpha|beta|gamma|Delta|delta|lambda|mu|sigma|omega|phi|infty|sum|prod|int|rightarrow|to|leftarrow|leftrightarrow|Rightarrow|in|notin|subset|cup|cap|emptyset|degree|circ|angle|triangle|perp|parallel|ldots|cdots|therefore|overline|bar|vec|text|mathrm|mathbf|mathit|operatorname)\b/;
  return String(value).split(/(\s+)/).map(function(part){
   if(!part||/^\s+$/.test(part))return part.replace(/\n/g,'<br>');
+  // فرمول‌های خامِ بدون دستور TeX مثل x^{2}-5x+6 را هم تشخیص بده.
+  // شرط وجود توان/زیرنویس یا عملگر ریاضی مانع تبدیل واژه‌های لاتین معمولی می‌شود.
   var match=known.exec(part);
   if(match)return plainText(part.slice(0,match.index))+texMath(part.slice(match.index));
+  var candidate=part.replace(/^[([{،؛:]+|[)\]},.!؟؛:]+$/g,'');
+  var looksMath=/[A-Za-z0-9]/.test(candidate) && (/\^|_/.test(candidate) || /[=+*/÷×]/.test(candidate) || /\d[A-Za-z]|[A-Za-z]\d/.test(candidate));
+  if(looksMath && /^[A-Za-z0-9{}^_+\-*/=().÷×≤≥≠]+$/.test(candidate)){
+    var at=part.indexOf(candidate);
+    return plainText(part.slice(0,at))+texMath(candidate)+plainText(part.slice(at+candidate.length));
+  }
   return plainText(part);
  }).join('');
 }
 function rich(el,text){
- var raw=String(text==null?'':text),hasFa=/[\u0600-\u06FF]/.test(raw);
+ var raw=String(text==null?'':text).replace(/\*\*/g,'');
+ var hasFa=/[\u0600-\u06FF]/.test(raw);
  el.setAttribute('dir',hasFa?'rtl':(/[A-Za-z]/.test(raw)?'ltr':'rtl'));
  var re=new RegExp(MATH_RE.source,'g'),last=0,out='',found=false,m;
  while((m=re.exec(raw))){
