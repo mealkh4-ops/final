@@ -217,23 +217,32 @@ async function revenuePanel(env,cid,mid){
 async function examDistinct(env,field,filters={}){
   const allowed=['grade','subject','chapter','section'];if(!allowed.includes(field))throw Error('فیلتر نامعتبر است.');
   const clauses=[],values=[];for(const f of allowed){if(f===field)break;
-    // بازه فصل (chapter_range) نیز باید روی فهرست بخش‌ها اعمال شود؛ قبلاً فقط p.chapter خوانده می‌شد و بخش‌های خارج از بازه هم نمایش داده می‌شد.
-    if(f==='chapter'&&Array.isArray(filters.chapter_range)&&filters.chapter_range.length){clauses.push(`chapter IN (${filters.chapter_range.map(()=>'?').join(',')})`);values.push(...filters.chapter_range);continue}
-    const v=String(filters[f]||'').trim();if(v){clauses.push(`${f}=?`);values.push(v)}}
-  const sql=`SELECT DISTINCT ${field} AS value FROM quiz_questions ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY ${field}`;
-  const r=await env.DB.prepare(sql).bind(...values).all();const list=(r.results||[]).map(x=>String(x.value||'')).filter(Boolean);
+    // بازه فصل (chapter_range) نیز باید روی فهرست بخش‌ها اعمال شود؛ مقایسه پس از TRIM انجام می‌شود.
+    if(f==='chapter'&&Array.isArray(filters.chapter_range)&&filters.chapter_range.length){clauses.push(`TRIM(chapter) IN (${filters.chapter_range.map(()=>'?').join(',')})`);values.push(...filters.chapter_range.map(examKey));continue}
+    const v=examKey(filters[f]);if(v){clauses.push(`TRIM(${f})=?`);values.push(v)}}
+  const sql=`SELECT DISTINCT TRIM(${field}) AS value FROM quiz_questions ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY TRIM(${field})`;
+  const r=await env.DB.prepare(sql).bind(...values).all();const list=(r.results||[]).map(x=>String(x.value??'')).filter(Boolean);
   // فصل‌ها باید مرتب‌سازی طبیعی شوند (فصل ۲ قبل از فصل ۱۰)، نه ترتیب بایتی SQLite.
   return field==='chapter'?sortChapters(list):list;
 }
 // سؤال‌های تکراری بانک (مثلاً بارگذاری دوباره یک فایل) نباید دوبار در یک آزمون بیایند.
 function uniqueQuestions(rows){const seen=new Set(),out=[];for(const q of rows){const key=[q.question,q.option1,q.option2,q.option3,q.option4].map(x=>String(x||'').replace(/\s+/g,' ').trim()).join('\u0001');if(seen.has(key))continue;seen.add(key);out.push(q)}return out}
-async function examSections(env,p,chapter){const r=await env.DB.prepare('SELECT section,MIN(id) AS first_id FROM quiz_questions WHERE grade=? AND subject=? AND chapter=? GROUP BY section ORDER BY first_id').bind(p.grade,p.subject,chapter).all();return (r.results||[]).map(x=>String(x.section||''));}
+// یکسان‌سازی متن‌های اکسل؛ فاصله انتهایی، نیم‌فاصله و تفاوت حروف عربی/فارسی
+// نباید باعث شود گزینه‌ای که کاربر انتخاب کرده در مرحله ساخت محدوده پیدا نشود.
+function examKey(value){return String(value??'').normalize('NFKC').replace(/[يى]/g,'ی').replace(/ك/g,'ک').replace(/[\u0640]/g,'').replace(/[\u200c\u200f\ufeff]/g,' ').replace(/\s+/g,' ').trim();}
+async function examSections(env,p,chapter){
+ const r=await env.DB.prepare("SELECT TRIM(COALESCE(section,'')) AS section,MIN(id) AS first_id FROM quiz_questions WHERE TRIM(grade)=? AND TRIM(subject)=? AND TRIM(chapter)=? GROUP BY TRIM(COALESCE(section,'')) ORDER BY first_id").bind(examKey(p.grade),examKey(p.subject),examKey(chapter)).all();
+ return (r.results||[]).map(x=>String(x.section??''));
+}
 async function examRangePairs(env,p){
- const rows=await env.DB.prepare('SELECT chapter,section,MIN(id) AS first_id FROM quiz_questions WHERE grade=? AND subject=? GROUP BY chapter,section ORDER BY first_id').bind(p.grade,p.subject).all();
- const chapters=sortChapters([...new Set((rows.results||[]).map(x=>String(x.chapter||''))) ]);const pairs=[];
- for(const chapter of chapters){const sections=(rows.results||[]).filter(x=>String(x.chapter||'')===chapter).sort((a,b)=>Number(a.first_id)-Number(b.first_id)).map(x=>String(x.section||''));for(const section of sections)pairs.push({chapter,section});}
- const start=pairs.findIndex(x=>x.chapter===p.chapter_start&&x.section===p.section_start);const end=pairs.findIndex(x=>x.chapter===p.chapter_end&&x.section===p.section_end);
- if(start<0||end<start)throw Error('ابتدا و انتهای محدوده معتبر نیست.');return pairs.slice(start,end+1);
+ const rows=await env.DB.prepare("SELECT TRIM(chapter) AS chapter,TRIM(COALESCE(section,'')) AS section,MIN(id) AS first_id FROM quiz_questions WHERE TRIM(grade)=? AND TRIM(subject)=? GROUP BY TRIM(chapter),TRIM(COALESCE(section,'')) ORDER BY first_id").bind(examKey(p.grade),examKey(p.subject)).all();
+ const normalizedRows=(rows.results||[]).map(x=>({chapter:String(x.chapter??''),section:String(x.section??''),first_id:Number(x.first_id||0)}));
+ const chapters=sortChapters([...new Set(normalizedRows.map(x=>x.chapter))]);const pairs=[];
+ for(const chapter of chapters){const sections=normalizedRows.filter(x=>examKey(x.chapter)===examKey(chapter)).sort((a,b)=>a.first_id-b.first_id);for(const item of sections)pairs.push({chapter:item.chapter,section:item.section});}
+ const findPair=(chapter,section)=>pairs.findIndex(x=>examKey(x.chapter)===examKey(chapter)&&examKey(x.section)===examKey(section));
+ const start=findPair(p.chapter_start,p.section_start),end=findPair(p.chapter_end,p.section_end);
+ if(start<0||end<0||end<start){throw Error(`محدوده انتخاب‌شده در بانک سؤال پیدا نشد. شروع: فصل «${p.chapter_start||'—'}»، بخش «${p.section_start||'—'}»؛ پایان: فصل «${p.chapter_end||'—'}»، بخش «${p.section_end||'—'}». لطفاً فایل اکسل و مقادیر فصل/بخش را بررسی کنید.`);}
+ return pairs.slice(start,end+1);
 }
 function addExamPairFilter(where,args,pairs){if(!Array.isArray(pairs)||!pairs.length)return;where.push('('+pairs.map(()=>'(chapter=? AND section=?)').join(' OR ')+')');for(const x of pairs)args.push(x.chapter,x.section);}
 async function examShow(env,cid,mid,title,stage,options,payload){
@@ -267,6 +276,8 @@ async function examGenerateForStudent(env,cid,p,count,duration){
 async function handleExamCallback(env,cid,mid,data){
   const st=await getState(env,cid);if(st.action!=='exam_flow')return send(env,cid,'مرحله ساخت آزمون منقضی شده است. از منوی همیار دوباره شروع کنید.');
   const p=st.payload||{},parts=data.split(':'),stage=parts[1],idx=Number(parts[2]);
+  // جلوگیری از کلیک روی دکمه‌های مرحله قبلی؛ callbackهای قدیمی نباید payload مرحله جدید را خراب کنند.
+  if(p.stage&&p.stage!==stage){await log(env,cid,'exam_stale_callback',`callback_stage=${stage}; current_stage=${p.stage}`,'warning');return send(env,cid,'این دکمه مربوط به مرحله قبلی است. لطفاً آخرین پیام ساخت آزمون را انتخاب کنید.');}
   if(!Number.isInteger(idx)||idx<0||!Array.isArray(p.options)||idx>=p.options.length)return send(env,cid,'انتخاب نامعتبر است؛ لطفاً دوباره از منوی آزمون شروع کنید.');
   const selected=p.options[idx];
   if(stage==='grade'){
