@@ -585,7 +585,7 @@ async function importQuestionFile(req,env){
 const EXAM_MATH_CSS=`.math{direction:ltr;unicode-bidi:isolate;display:inline-block;vertical-align:-.18em;max-width:100%;overflow-x:auto;white-space:normal;font-family:'Cambria Math','STIX Two Math',Cambria,serif;font-size:1.16em;line-height:1.65;padding:0 .12em;margin:0 .08em;color:#172554}.frac{display:inline-flex;flex-direction:column;justify-content:center;vertical-align:middle;text-align:center;line-height:1.05;margin:0 3px;min-width:1.05em}.frac>span:first-child{border-bottom:1.4px solid currentColor;padding:0 4px 3px}.frac>span:last-child{padding:3px 4px 0}.radical{display:inline-flex;align-items:center;vertical-align:middle}.radical>span{border-top:1.4px solid currentColor;padding:2px 4px 0}.ovl{border-top:1.4px solid currentColor}.textext{font-family:Tahoma,Arial,sans-serif;font-size:.9em}.math sup,.math sub{font-size:.72em;line-height:0;position:relative;vertical-align:baseline}.math sup{top:-.58em}.math sub{bottom:-.22em}.question .math,.qtext .math,.otext .math{white-space:normal}`;
 const EXAM_MATH_JS=String.raw`
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
-var TEX_SYMBOLS={times:'×',cdot:'·',div:'÷',pm:'±',mp:'∓',leq:'≤',le:'≤',geq:'≥',ge:'≥',neq:'≠',ne:'≠',approx:'≈',pi:'π',theta:'θ',alpha:'α',beta:'β',gamma:'γ',Delta:'Δ',delta:'δ',lambda:'λ',mu:'μ',sigma:'σ',omega:'ω',phi:'φ',infty:'∞',sum:'∑',prod:'∏',int:'∫',rightarrow:'→',to:'→',leftarrow:'←',leftrightarrow:'↔',Rightarrow:'⇒',in:'∈',notin:'∉',subset:'⊂',cup:'∪',cap:'∩',emptyset:'∅',degree:'°',circ:'°',angle:'∠',triangle:'△',perp:'⊥',parallel:'∥',ldots:'…',cdots:'⋯',therefore:'∴'};
+var TEX_SYMBOLS={times:'×',cdot:'·',div:'÷',pm:'±',mp:'∓',leq:'≤',le:'≤',geq:'≥',ge:'≥',neq:'≠',ne:'≠',approx:'≈',pi:'π',theta:'θ',alpha:'α',beta:'β',gamma:'γ',Delta:'Δ',delta:'δ',lambda:'λ',mu:'μ',sigma:'σ',omega:'ω',phi:'φ',infty:'∞',sum:'∑',prod:'∏',int:'∫',rightarrow:'→',to:'→',leftarrow:'←',leftrightarrow:'↔',Rightarrow:'⇒',in:'∈',notin:'∉',subset:'⊂',cup:'∪',cap:'∩',emptyset:'∅',degree:'°',circ:'°',angle:'∠',triangle:'△',perp:'⊥',parallel:'∥',ldots:'…',cdots:'⋯',therefore:'∴',ell:'ℓ',varepsilon:'ε',not:'¬',nmid:'∤',mid:'∣',because:'∵',iff:'⇔',equiv:'≡',cong:'≅',propto:'∝',forall:'∀',exists:'∃',partial:'∂',nabla:'∇',Re:'ℜ',Im:'ℑ'};
 var TEX_FUNCS={log:1,ln:1,sin:1,cos:1,tan:1,cot:1,lim:1,max:1,min:1};
 function texMath(src){
  var input=String(src==null?'':src).trim(),pos=0;
@@ -637,16 +637,16 @@ var LOOKS_LIKE_TEX=/\\[A-Za-z]+|[A-Za-z0-9)\]]\^[A-Za-z0-9{(-]/;
 function renderBareTexInText(value){
  // بانک سؤال گاهی فرمول را بدون $...$ و درون جمله فارسی ذخیره می‌کند.
  // ابتدا متن را به قطعات فاصله‌دار می‌شکنیم و فقط قطعات دارای دستور شناخته‌شده TeX را رندر می‌کنیم.
- var known=/\\(?:frac|dfrac|tfrac|sqrt|times|cdot|div|pm|mp|leq|le|geq|ge|neq|ne|approx|pi|theta|alpha|beta|gamma|Delta|delta|lambda|mu|sigma|omega|phi|infty|sum|prod|int|rightarrow|to|leftarrow|leftrightarrow|Rightarrow|in|notin|subset|cup|cap|emptyset|degree|circ|angle|triangle|perp|parallel|ldots|cdots|therefore|overline|bar|vec|text|mathrm|mathbf|mathit|operatorname)\b/;
+ var known=/\\(?:frac|dfrac|tfrac|sqrt|times|cdot|div|pm|mp|leq|le|geq|ge|neq|ne|approx|pi|theta|alpha|beta|gamma|Delta|delta|lambda|mu|sigma|omega|phi|infty|sum|prod|int|rightarrow|to|leftarrow|leftrightarrow|Rightarrow|in|notin|subset|cup|cap|emptyset|degree|circ|angle|triangle|perp|parallel|ldots|cdots|therefore|overline|bar|vec|text|mathrm|mathbf|mathit|operatorname|ell|varepsilon|not|nmid|mid|because|iff|equiv|cong|propto|forall|exists|partial|nabla|Re|Im)\b/;
  return String(value).split(/(\s+)/).map(function(part){
   if(!part||/^\s+$/.test(part))return part.replace(/\n/g,'<br>');
   // فرمول‌های خامِ بدون دستور TeX مثل x^{2}-5x+6 را هم تشخیص بده.
   // شرط وجود توان/زیرنویس یا عملگر ریاضی مانع تبدیل واژه‌های لاتین معمولی می‌شود.
   var match=known.exec(part);
   if(match)return plainText(part.slice(0,match.index))+texMath(part.slice(match.index));
-  var candidate=part.replace(/^[([{،؛:]+|[)\]},.!؟؛:]+$/g,'');
+  var candidate=part.replace(/^[،؛:]+|[،؛:!?؟]+$/g,''); // پرانتزها و کروشه‌ها جزئی از ساختار فرمول‌اند و نباید حذف شوند.
   var looksMath=/[A-Za-z0-9]/.test(candidate) && (/\^|_/.test(candidate) || /[=+*/÷×]/.test(candidate) || /\d[A-Za-z]|[A-Za-z]\d/.test(candidate));
-  if(looksMath && /^[A-Za-z0-9{}^_+\-*/=().÷×≤≥≠]+$/.test(candidate)){
+  if(looksMath && /^[A-Za-z0-9{}^_+\-*/=()[\].,÷×≤≥≠±∞π√∑∏∫]+$/.test(candidate)){
     var at=part.indexOf(candidate);
     return plainText(part.slice(0,at))+texMath(candidate)+plainText(part.slice(at+candidate.length));
   }
