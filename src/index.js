@@ -216,10 +216,17 @@ async function revenuePanel(env,cid,mid){
 }
 async function examDistinct(env,field,filters={}){
   const allowed=['grade','subject','chapter','section'];if(!allowed.includes(field))throw Error('فیلتر نامعتبر است.');
-  const clauses=[],values=[];for(const f of allowed){if(f===field)break;const v=String(filters[f]||'').trim();if(v){clauses.push(`${f}=?`);values.push(v)}}
+  const clauses=[],values=[];for(const f of allowed){if(f===field)break;
+    // بازه فصل (chapter_range) نیز باید روی فهرست بخش‌ها اعمال شود؛ قبلاً فقط p.chapter خوانده می‌شد و بخش‌های خارج از بازه هم نمایش داده می‌شد.
+    if(f==='chapter'&&Array.isArray(filters.chapter_range)&&filters.chapter_range.length){clauses.push(`chapter IN (${filters.chapter_range.map(()=>'?').join(',')})`);values.push(...filters.chapter_range);continue}
+    const v=String(filters[f]||'').trim();if(v){clauses.push(`${f}=?`);values.push(v)}}
   const sql=`SELECT DISTINCT ${field} AS value FROM quiz_questions ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY ${field}`;
-  const r=await env.DB.prepare(sql).bind(...values).all();return (r.results||[]).map(x=>String(x.value||'')).filter(Boolean);
+  const r=await env.DB.prepare(sql).bind(...values).all();const list=(r.results||[]).map(x=>String(x.value||'')).filter(Boolean);
+  // فصل‌ها باید مرتب‌سازی طبیعی شوند (فصل ۲ قبل از فصل ۱۰)، نه ترتیب بایتی SQLite.
+  return field==='chapter'?sortChapters(list):list;
 }
+// سؤال‌های تکراری بانک (مثلاً بارگذاری دوباره یک فایل) نباید دوبار در یک آزمون بیایند.
+function uniqueQuestions(rows){const seen=new Set(),out=[];for(const q of rows){const key=[q.question,q.option1,q.option2,q.option3,q.option4].map(x=>String(x||'').replace(/\s+/g,' ').trim()).join('\u0001');if(seen.has(key))continue;seen.add(key);out.push(q)}return out}
 async function examShow(env,cid,mid,title,stage,options,payload){
   if(!options.length){await clearState(env,cid);return send(env,cid,'برای این محدوده هنوز سؤالی در بانک همیار ثبت نشده است. لطفاً محدوده دیگری انتخاب کنید.');}
   await state(env,cid,'exam_flow',{...payload,stage,options});
@@ -232,23 +239,21 @@ async function examGenerateForStudent(env,cid,p,count,duration){
   const fields=['grade','subject','section','difficulty'],clauses=[],values=[];for(const f of fields){const v=String(p[f]||'').trim();if(v){clauses.push(`${f}=?`);values.push(v)}}
   const range=Array.isArray(p.chapter_range)?p.chapter_range:[];if(range.length){clauses.push(`chapter IN (${range.map(()=>'?').join(',')})`);values.push(...range);}else if(p.chapter){clauses.push('chapter=?');values.push(p.chapter)}
   if(!clauses.some(x=>x.startsWith('grade='))||!clauses.some(x=>x.startsWith('subject=')))throw Error('محدوده آزمون ناقص است.');
-  const result=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE ${clauses.join(' AND ')}`).bind(...values).all();const pool=result.results||[];
+  const result=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE ${clauses.join(' AND ')}`).bind(...values).all();const pool=uniqueQuestions(result.results||[]);
   if(pool.length<count){const opts=[...new Set([Math.min(5,pool.length),Math.min(10,pool.length),Math.min(15,pool.length),Math.min(20,pool.length)])].filter(n=>n>0);await examShow(env,cid,null,`در این بازه فقط ${pool.length} سؤال موجود است؛ تعداد دیگری انتخاب کنید:`,'count',opts.map(n=>({value:n,label:`${n} سؤال`})),{...p,available:pool.length,duration_minutes:duration});return;}
   const date=faDate(new Date());const quota=await env.DB.prepare("INSERT INTO daily_exam_usage(chat_id,usage_date,exam_count) VALUES(?,?,1) ON CONFLICT(chat_id,usage_date) DO UPDATE SET exam_count=exam_count+1 WHERE exam_count<10").bind(String(cid),date).run();if(!(quota.meta?.changes>0)){const used=await env.DB.prepare('SELECT exam_count FROM daily_exam_usage WHERE chat_id=? AND usage_date=?').bind(String(cid),date).first();throw Error(`سهمیه روزانه شما تکمیل شده است (${Number(used?.exam_count||10)} از ۱۰ آزمون). فردا دوباره تلاش کنید.`)}
   try{
     const history=await env.DB.prepare('SELECT question_id FROM exam_question_history WHERE chat_id=? ORDER BY used_at DESC LIMIT 500').bind(String(cid)).all();const used=new Set((history.results||[]).map(x=>Number(x.question_id)));const fresh=pool.filter(q=>!used.has(Number(q.id)));const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];}return a;};shuffle(fresh);const fallback=shuffle(pool.filter(q=>used.has(Number(q.id))));const chosen=fresh.slice(0,count);if(chosen.length<count)chosen.push(...fallback.slice(0,count-chosen.length));if(chosen.length!==count)throw Error(`تعداد نهایی سؤال‌ها دقیق نیست: ${chosen.length} از ${count}`);
-    const u=await user(env,cid),meta={...p,chapter:p.chapter_range?.length?`${p.chapter_range[0]} تا ${p.chapter_range.at(-1)}`:p.chapter,duration_minutes:duration,chat_id:String(cid),brand:'همیار بات | @hamyarr_bot',teacher_print:u?.user_type==='teacher'};
-    for(const q of chosen)await env.DB.prepare('INSERT OR REPLACE INTO exam_question_history(chat_id,question_id,used_at) VALUES(?,?,?)').bind(String(cid),Number(q.id),now()).run();await env.DB.prepare('DELETE FROM exam_question_history WHERE chat_id=? AND rowid NOT IN (SELECT rowid FROM exam_question_history WHERE chat_id=? ORDER BY used_at DESC LIMIT 500)').bind(String(cid),String(cid)).run();
+    // meta فقط فیلدهای لازم صفحه را دارد؛ قبلاً کل state ربات (از جمله فهرست دکمه‌ها: options) داخل فایل HTML ریخته می‌شد.
+    const rangeList=Array.isArray(p.chapter_range)?p.chapter_range:[],chapterLabel=rangeList.length>1?`${rangeList[0]} تا ${rangeList.at(-1)}`:(rangeList[0]||p.chapter||'');
+    const u=await user(env,cid),meta={grade:p.grade||'',subject:p.subject||'',chapter:chapterLabel,section:p.section||'',difficulty:p.difficulty||'',chapter_range:rangeList,duration_minutes:duration,chat_id:String(cid)};
     const html=u?.user_type==='teacher'?buildTeacherPrintHtml(chosen,meta):buildOfflineExamHtml(chosen,meta);const bytes=new TextEncoder().encode(html);const caption=u?.user_type==='teacher'?`🖨 آزمون چاپی معلم آماده شد\n${p.grade} | ${p.subject} | ${count} سؤال\nفایل HTML را باز کنید و از گزینه چاپ، آن را به PDF تبدیل کنید.`:`🧪 آزمون شما آماده شد\n📚 ${p.grade} | ${p.subject}\n📝 ${count} سؤال | ⏱ ${duration} دقیقه\nساخته‌شده توسط همیار بات`;
-    await sendBinaryDocument(env,cid,bytes,`hamyar-exam-${Date.now()}.html`,caption);await log(env,cid,'student_exam_sent',`grade=${p.grade}; subject=${p.subject}; count=${chosen.length}; requested=${count}; duration=${duration}; teacher=${u?.user_type==='teacher'}`);await clearState(env,cid);
+    await sendBinaryDocument(env,cid,bytes,`hamyar-exam-${Date.now()}.html`,caption);
+    // تاریخچه فقط پس از ارسال موفق ثبت می‌شود (قبلاً اگر ارسال فایل شکست می‌خورد، سؤال‌هایی که دانش‌آموز هرگز دریافت نکرده بود «مصرف‌شده» حساب می‌شدند) و به‌صورت یک batch انجام می‌شود تا سقف تعداد کوئری D1 پر نشود.
+    try{const usedAt=now(),stmts=chosen.map(q=>env.DB.prepare('INSERT OR REPLACE INTO exam_question_history(chat_id,question_id,used_at) VALUES(?,?,?)').bind(String(cid),Number(q.id),usedAt));stmts.push(env.DB.prepare('DELETE FROM exam_question_history WHERE chat_id=? AND rowid NOT IN (SELECT rowid FROM exam_question_history WHERE chat_id=? ORDER BY used_at DESC LIMIT 500)').bind(String(cid),String(cid)));await env.DB.batch(stmts)}catch(historyError){await log(env,cid,'exam_history_error',String(historyError),'error')}
+    await log(env,cid,'student_exam_sent',`grade=${p.grade}; subject=${p.subject}; count=${chosen.length}; requested=${count}; duration=${duration}; teacher=${u?.user_type==='teacher'}`);await clearState(env,cid);
   }catch(e){await env.DB.prepare('UPDATE daily_exam_usage SET exam_count=MAX(0,exam_count-1) WHERE chat_id=? AND usage_date=?').bind(String(cid),date).run();throw e;}
 }
-function buildTeacherPrintHtml(questions,meta){const rows=questions.map((q,i)=>`<article class="q"><div class="qhead">سؤال ${i+1} <span>${esc(q.difficulty||'—')}</span><small>${esc(q.chapter||'')}</small></div><div class="question math-source">${esc(q.question||'').replace(/\n/g,'<br>')}</div><ol type="الف">${[1,2,3,4].map(n=>`<li class="math-source ${Number(q.correct_option)===n?'answer':''}">${esc(q['option'+n]||'')}</li>`).join('')}</ol><div class="key math-source">پاسخ صحیح: گزینه ${['','۱','۲','۳','۴'][Number(q.correct_option)]||'—'} ${q.explanation?` | توضیح: ${esc(q.explanation)}`:''}</div></article>`).join('');return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>آزمون چاپی همیار</title><style>*{box-sizing:border-box}body{font-family:Tahoma,Arial,sans-serif;color:#111;margin:0;background:#eef2f7;line-height:1.9}.sheet{max-width:210mm;margin:12px auto;background:#fff;padding:14mm 15mm;box-shadow:0 2px 18px #0002}.head{text-align:center;border-bottom:2px solid #111;padding-bottom:10px;margin-bottom:15px}.brand{font-size:12px;font-weight:bold}.title{font-size:21px;margin:5px}.meta{font-size:12px;display:flex;justify-content:space-between;flex-wrap:wrap}.fields{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0 18px;font-size:12px}.line{border-bottom:1px dotted #333;min-width:100px}.q{border:1px solid #aaa;border-radius:5px;padding:10px 12px;margin:10px 0;break-inside:avoid;page-break-inside:avoid}.qhead{font-weight:bold;border-bottom:1px solid #ddd;padding-bottom:4px;margin-bottom:6px}.qhead span{font-size:11px;background:#eee;border-radius:20px;padding:2px 7px;margin-right:8px}.qhead small{float:left;font-weight:normal}.question{font-weight:bold;overflow-wrap:anywhere}.math{direction:ltr;unicode-bidi:isolate;display:inline-flex;align-items:center;font-family:"Cambria Math",Cambria,serif;font-size:1.12em}.frac{display:inline-flex;flex-direction:column;text-align:center;line-height:1.12;margin:0 2px}.frac>span:first-child{border-bottom:1px solid currentColor;padding:0 3px 2px}.frac>span:last-child{padding:2px 3px 0}.radical{display:inline-flex;align-items:center}.radical>span{border-top:1px solid currentColor;padding:1px 3px 0}.math sup,.math sub{font-size:.72em;line-height:0;position:relative}.math sup{top:-.5em}.math sub{bottom:-.2em}.q ol{margin:5px 20px 0 0;padding:0 20px 0 0}.q li{padding:1px 4px;overflow-wrap:anywhere}.answer{font-weight:bold;text-decoration:underline}.key{font-size:11px;border-top:1px dashed #bbb;margin-top:7px;padding-top:5px}.foot{text-align:center;border-top:1px solid #888;margin-top:16px;padding-top:7px;font-size:10px}.print{display:block;margin:12px auto;padding:10px 22px;border:0;border-radius:8px;background:#1769aa;color:white;font:inherit;cursor:pointer}@page{size:A4;margin:10mm}@media print{body{background:#fff}.sheet{width:auto;max-width:none;margin:0;padding:0;box-shadow:none}.print{display:none}.q{border-color:#777}.foot{position:fixed;bottom:0;left:0;right:0;background:white}.qhead small{float:left}}</style></head><body><button class="print" onclick="window.print()">🖨 چاپ / ذخیره به PDF</button><main class="sheet"><header class="head"><div class="brand">همیار بات | @hamyarr_bot</div><h1 class="title">آزمون ${esc(meta.subject||'')}</h1><div class="meta"><span>پایه: ${esc(meta.grade||'')}</span><span>بازه: ${esc(meta.chapter_range?.[0]||'همه')} تا ${esc(meta.chapter_range?.at(-1)||'همه')}</span><span>تعداد: ${questions.length} سؤال</span><span>شناسه: ${esc(meta.chat_id||'')}</span></div></header><div class="fields"><div>نام و نام خانوادگی: <span class="line">&nbsp;</span></div><div>تاریخ: <span class="line">&nbsp;</span></div><div>مدت آزمون: <span class="line">${Number(meta.duration_minutes||0)} دقیقه</span></div><div>نمره: <span class="line">&nbsp;</span></div></div>${rows}<footer class="foot">همیار بات | @hamyarr_bot — Chat ID: ${esc(meta.chat_id||'')}</footer></main><script>
-function escMath(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function texMath(s){const x=String(s||'').trim(),slash=String.fromCharCode(92),sym={times:'×',cdot:'·',div:'÷',pm:'±',leq:'≤',le:'≤',geq:'≥',ge:'≥',neq:'≠',pi:'π',theta:'θ',alpha:'α',beta:'β',gamma:'γ',infty:'∞',sum:'∑',rightarrow:'→'};let i=0;const until=e=>{let o='';while(i<x.length&&x[i]!==e)o+=atom();return o},group=()=>{while(x[i]===' ')i++;if(x[i]==='{'){i++;let v=until('}');if(x[i]==='}')i++;return v}return atom()},atom=()=>{let c=x[i++];if(!c)return '';if(c==='{'){let v=until('}');if(x[i]==='}')i++;return v}if(c==='^'||c==='_'){let v=group();return c==='^'?'<sup>'+v+'</sup>':'<sub>'+v+'</sub>'}if(c===slash){let m=x.slice(i).match(/^[A-Za-z]+/);if(!m)return escMath(x[i++]||'');i+=m[0].length;let k=m[0];if(k==='frac'||k==='dfrac'||k==='tfrac'){let a=group(),b=group();return '<span class="frac"><span>'+a+'</span><span>'+b+'</span></span>'}if(k==='sqrt')return '<span class="radical">√<span>'+group()+'</span></span>';if(['text','mathrm','mathbf'].includes(k))return group();if(k==='left'||k==='right')return '';return sym[k]||escMath(k)}return escMath(c)};let o='';while(i<x.length)o+=atom();return '<span class="math" dir="ltr">'+o+'</span>'}
-function richMath(el){const slash=String.fromCharCode(92),raw=String(el.textContent||'').replaceAll(slash+'(','$').replaceAll(slash+')','$').replaceAll(slash+'[','$$').replaceAll(slash+']','$$');const re=/\\$\\$([\\s\\S]+?)\\$\\$|\\$([^$\\n]+)\\$/g;let last=0,m,out='';while((m=re.exec(raw))){out+=escMath(raw.slice(last,m.index)).replace(/\\n/g,'<br>');out+=texMath(m[1]||m[2]);last=re.lastIndex}out+=escMath(raw.slice(last)).replace(/\\n/g,'<br>');if(!m&&!/[\\u0600-\\u06FF]/.test(raw)&&/\\\\(frac|dfrac|tfrac|sqrt|times|cdot)|\\^|_/.test(raw))out=texMath(raw);el.innerHTML=out}
-document.querySelectorAll('.math-source').forEach(richMath);
-</script></body></html>`}
 
 async function handleExamCallback(env,cid,mid,data){
   const st=await getState(env,cid);if(st.action!=='exam_flow')return send(env,cid,'مرحله ساخت آزمون منقضی شده است. از منوی همیار دوباره شروع کنید.');
@@ -483,7 +488,7 @@ if(st.action==='split_wait'&&m.document){
 async function stats(env){let q=async sql=>(await env.DB.prepare(sql).first())?.n||0;return {users:await q('SELECT COUNT(*) n FROM users'),new_today:await env.DB.prepare("SELECT COUNT(*) n FROM users WHERE date(created_at,'+3 hours','+30 minutes')=?").bind(faDate(new Date())).first().then(x=>x?.n||0),active_subscriptions:await q("SELECT COUNT(*) n FROM subscriptions WHERE is_active=1 AND julianday(expires_at)>julianday('now')"),inactive_subscriptions:await q("SELECT COUNT(*) n FROM users u LEFT JOIN subscriptions s USING(chat_id) WHERE s.chat_id IS NULL OR s.is_active=0 OR julianday(s.expires_at)<=julianday('now')"),pending_payments:await q("SELECT COUNT(*) n FROM payments WHERE status='pending'"),notes:await q('SELECT COUNT(*) n FROM notes'),activities:await q('SELECT COUNT(*) n FROM activity_log')}}
 
 function normalizeQuestionHeader(value){
-  return String(value??'').trim().toLowerCase().replace(/[يى]/g,'ی').replace(/ك/g,'ک').replace(/[\s‌_\-]+/g,'').replace(/[()（）]/g,'');
+  return String(value??'').trim().toLowerCase().replace(/[يى]/g,'ی').replace(/ك/g,'ک').replace(/[٠-٩]/g,d=>String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))).replace(/[۰-۹]/g,d=>String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/[\s‌_\-]+/g,'').replace(/[()（）]/g,'');
 }
 const QUESTION_HEADERS={
   grade:['پایه','پايه','grade'],subject:['درس','موضوع','subject'],chapter:['فصل','chapter'],section:['بخش','مبحث','section'],
@@ -532,44 +537,182 @@ async function importQuestionFile(req,env){
   await log(env,null,'question_bank_import',`file=${String(file.name||'')}; rows=${out.length}`);
   return json({ok:true,inserted:out.length});
 }
-function escapeHtml(value){return String(value??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));}
+// ===== ساخت فایل HTML آزمون (دانش‌آموز و چاپی معلم) =====
+// موتور نمایش فرمول و منطق صفحه به‌صورت String.raw نگه‌داری می‌شود تا نیازی به دوبار escape کردن \ نباشد.
+// هر دو خروجی (آفلاین دانش‌آموز و چاپی معلم) از همین موتور مشترک استفاده می‌کنند.
+const EXAM_MATH_CSS=`.math{direction:ltr;unicode-bidi:isolate;display:inline-block;vertical-align:middle;max-width:100%;overflow-x:auto;white-space:pre-wrap;font-family:'Cambria Math',Cambria,serif;font-size:1.13em}.frac{display:inline-flex;flex-direction:column;vertical-align:middle;text-align:center;line-height:1.15;margin:0 2px}.frac>span:first-child{border-bottom:1px solid currentColor;padding:0 3px 2px}.frac>span:last-child{padding:2px 3px 0}.radical{display:inline-flex;align-items:center}.radical>span{border-top:1px solid currentColor;padding:1px 3px 0}.ovl{border-top:1px solid currentColor}.textext{font-family:Tahoma,Arial,sans-serif;font-size:.9em}.math sup,.math sub{font-size:.72em;line-height:0;position:relative;vertical-align:baseline}.math sup{top:-.55em}.math sub{bottom:-.2em}`;
+const EXAM_MATH_JS=String.raw`
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+var TEX_SYMBOLS={times:'×',cdot:'·',div:'÷',pm:'±',mp:'∓',leq:'≤',le:'≤',geq:'≥',ge:'≥',neq:'≠',ne:'≠',approx:'≈',pi:'π',theta:'θ',alpha:'α',beta:'β',gamma:'γ',Delta:'Δ',delta:'δ',lambda:'λ',mu:'μ',sigma:'σ',omega:'ω',phi:'φ',infty:'∞',sum:'∑',prod:'∏',int:'∫',rightarrow:'→',to:'→',leftarrow:'←',leftrightarrow:'↔',Rightarrow:'⇒',in:'∈',notin:'∉',subset:'⊂',cup:'∪',cap:'∩',emptyset:'∅',degree:'°',circ:'°',angle:'∠',triangle:'△',perp:'⊥',parallel:'∥',ldots:'…',cdots:'⋯',therefore:'∴'};
+var TEX_FUNCS={log:1,ln:1,sin:1,cos:1,tan:1,cot:1,lim:1,max:1,min:1};
+function texMath(src){
+ var input=String(src==null?'':src).trim(),pos=0;
+ function peek(){return input.charAt(pos)}
+ function skipSpaces(){while(pos<input.length&&/\s/.test(peek()))pos++}
+ function until(end){var out='';while(pos<input.length&&peek()!==end)out+=atom();return out}
+ function group(){skipSpaces();if(peek()==='{'){pos++;var v=until('}');if(peek()==='}')pos++;return v}return atom()}
+ function atom(){
+  var c=input.charAt(pos++);
+  if(!c)return '';
+  if(c==='{'){var v=until('}');if(peek()==='}')pos++;return v}
+  if(c==='}')return '';
+  if(c==='^'||c==='_'){
+   var nx=peek();
+   if(!nx||nx==='_'||/\s/.test(nx))return esc(c);
+   var g=group();
+   if(c==='^'&&g==='°')return g;
+   return c==='^'?'<sup>'+g+'</sup>':'<sub>'+g+'</sub>';
+  }
+  if(c==='\n')return '<br>';
+  if(c!=='\\')return esc(c);
+  var d=peek();
+  if(!d)return '';
+  if(d==='\\'){pos++;return '<br>'}
+  if('{}%$&#_'.indexOf(d)>=0){pos++;return esc(d)}
+  if(d===','||d===';'||d===':'||d===' '){pos++;return '&nbsp;'}
+  if(d==='!'){pos++;return ''}
+  var m=input.slice(pos).match(/^[A-Za-z]+/);
+  if(!m){pos++;return esc(d)}
+  pos+=m[0].length;
+  var cmd=m[0];
+  if(cmd==='frac'||cmd==='dfrac'||cmd==='tfrac'){var n=group(),dn=group();return '<span class="frac"><span>'+n+'</span><span>'+dn+'</span></span>'}
+  if(cmd==='sqrt'){var deg='';if(peek()==='['){pos++;deg=until(']');if(peek()===']')pos++}var r=group();return '<span class="radical">'+(deg?'<sup>'+deg+'</sup>':'')+'√<span>'+r+'</span></span>'}
+  if(cmd==='overline'||cmd==='bar'||cmd==='overrightarrow'||cmd==='vec')return '<span class="ovl">'+group()+'</span>';
+  if(cmd==='text'||cmd==='mathrm'||cmd==='mathbf'||cmd==='mathit'||cmd==='operatorname')return '<span class="textext">'+group()+'</span>';
+  if(cmd==='left'||cmd==='right'){if(peek()==='.')pos++;return ''}
+  if(cmd==='quad')return '&nbsp;&nbsp;';
+  if(cmd==='qquad')return '&nbsp;&nbsp;&nbsp;&nbsp;';
+  if(TEX_FUNCS[cmd])return cmd;
+  return TEX_SYMBOLS[cmd]||esc(cmd);
+ }
+ var out='';
+ while(pos<input.length)out+=atom();
+ return '<span class="math" dir="ltr">'+out+'</span>';
+}
+function plainText(s){return esc(s).replace(/\n/g,'<br>')}
+var MATH_RE=/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*[^\s$])?)\$(?!\d)/g;
+var LOOKS_LIKE_TEX=/\\[A-Za-z]+|[A-Za-z0-9)\]]\^[A-Za-z0-9{(-]/;
+function rich(el,text){
+ var raw=String(text==null?'':text),hasFa=/[\u0600-\u06FF]/.test(raw);
+ el.setAttribute('dir',hasFa?'rtl':(/[A-Za-z]/.test(raw)?'ltr':'rtl'));
+ var re=new RegExp(MATH_RE.source,'g'),last=0,out='',found=false,m;
+ while((m=re.exec(raw))){
+  found=true;
+  out+=plainText(raw.slice(last,m.index));
+  out+=texMath(m[1]||m[2]||m[3]||m[4]);
+  last=re.lastIndex;
+ }
+ out+=plainText(raw.slice(last));
+ if(!found&&!hasFa&&LOOKS_LIKE_TEX.test(raw))out=texMath(raw);
+ el.innerHTML=out;
+}
+`;
+const EXAM_APP_JS=String.raw`
+var index=0,answers={},finished=false,clock=null;
+function $(id){return document.getElementById(id)}
+var levelText=[DATA.meta.grade,DATA.meta.subject,DATA.meta.chapter||'همه فصل‌ها',DATA.meta.section||'همه بخش‌ها',DATA.meta.difficulty||'همه سطح‌ها'].filter(Boolean).join(' | ');
+$('meta').textContent=levelText+' — '+DATA.questions.length+' سؤال';
+function render(){
+ var q=DATA.questions[index];
+ $('number').textContent='سؤال '+(index+1)+' از '+DATA.questions.length;
+ rich($('question'),q.question);
+ $('options').innerHTML='';
+ for(var n=1;n<=4;n++){(function(n){
+  var label=document.createElement('label');label.className='opt'+(answers[q.id]===n?' selected':'');
+  var radio=document.createElement('input');radio.type='radio';radio.name='answer';radio.checked=answers[q.id]===n;radio.disabled=finished;
+  radio.onchange=function(){answers[q.id]=n;render()};
+  var span=document.createElement('span');span.className='otext';rich(span,q['option'+n]);
+  label.appendChild(radio);label.appendChild(span);$('options').appendChild(label);
+ })(n)}
+ $('prev').disabled=index===0||finished;
+ $('next').disabled=index===DATA.questions.length-1||finished;
+ $('submit').classList.toggle('hidden',finished);
+ $('bar').style.width=((index+1)/DATA.questions.length*100)+'%';
+ $('answered').textContent='پاسخ‌داده‌شده: '+Object.keys(answers).length+' / '+DATA.questions.length;
+ $('nav').innerHTML='';
+ DATA.questions.forEach(function(x,i){
+  var b=document.createElement('button');b.textContent=i+1;
+  b.className=(answers[x.id]?'done ':'')+(i===index?'current':'');b.disabled=finished;
+  b.onclick=function(){index=i;render()};$('nav').appendChild(b);
+ });
+}
+$('prev').onclick=function(){if(index>0){index--;render()}};
+$('next').onclick=function(){if(index<DATA.questions.length-1){index++;render()}};
+function finish(){
+ if(finished)return;
+ finished=true;clearInterval(clock);
+ var correct=0,wrong=0,unanswered=0,levels={'آسان':0,'متوسط':0,'سخت':0};
+ DATA.questions.forEach(function(q){
+  if(levels[q.difficulty]!==undefined)levels[q.difficulty]++;
+  if(!answers[q.id])unanswered++;else if(answers[q.id]===Number(q.correct_option))correct++;else wrong++;
+ });
+ var pct=Math.round(correct/DATA.questions.length*100);
+ $('exam').classList.add('hidden');$('result').classList.remove('hidden');
+ $('score').textContent='درصد کسب‌شده: '+pct+'٪';
+ $('stats').innerHTML=[['کل سؤال‌ها',DATA.questions.length],['درست',correct],['اشتباه',wrong],['بدون پاسخ',unanswered]].map(function(r){return '<div class="stat"><span class="muted">'+r[0]+'</span><b>'+r[1]+'</b></div>'}).join('');
+ $('typeSummary').textContent='توزیع سطح سؤالات: آسان '+levels['آسان']+' · متوسط '+levels['متوسط']+' · سخت '+levels['سخت'];
+ $('review').innerHTML='';
+ DATA.questions.forEach(function(q,i){
+  var status=!answers[q.id]?'unanswered':answers[q.id]===Number(q.correct_option)?'correct':'wrong';
+  var box=document.createElement('div');box.className='review-item '+status;
+  var head=document.createElement('div');head.className='qtitle';
+  var no=document.createElement('span');no.className='qno';no.textContent='سؤال '+(i+1);
+  var body=document.createElement('div');body.className='qtext';rich(body,q.question);
+  head.appendChild(no);head.appendChild(body);
+  var level=document.createElement('span');level.className='level';level.textContent='سطح: '+(q.difficulty||'نامشخص');
+  var ans=document.createElement('p');
+  ans.textContent='وضعیت: '+(status==='correct'?'پاسخ درست':status==='wrong'?'پاسخ اشتباه':'بدون پاسخ')+' | پاسخ شما: '+(answers[q.id]?'گزینه '+answers[q.id]:'—')+' | پاسخ صحیح: گزینه '+q.correct_option;
+  var exp=document.createElement('div');exp.className='explain';rich(exp,q.explanation||'توضیحی برای این سؤال ثبت نشده است.');
+  box.appendChild(head);box.appendChild(level);box.appendChild(ans);box.appendChild(exp);$('review').appendChild(box);
+ });
+ $('timer').textContent='پایان';$('nav').innerHTML='';
+}
+$('submit').onclick=function(){
+ var left=DATA.questions.length-Object.keys(answers).length;
+ $('confirmText').textContent=left>0?('هنوز '+left+' سؤال بدون پاسخ است. آزمون پایان یابد؟'):'آزمون پایان یابد و نتیجه نمایش داده شود؟';
+ $('confirmBox').classList.remove('hidden');
+};
+$('confirmYes').onclick=finish;
+$('confirmNo').onclick=function(){$('confirmBox').classList.add('hidden')};
+var timerDeadline=performance.now()+DURATION_MIN*60*1000;
+function tick(){
+ if(finished)return;
+ var seconds=Math.max(0,Math.ceil((timerDeadline-performance.now())/1000));
+ $('timer').textContent=String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');
+ if(seconds<=0)finish();
+}
+clock=setInterval(tick,250);tick();render();
+`;
+
+const FA_DIGITS=['','۱','۲','۳','۴'];
+function examJson(questions,meta){
+ const slim=questions.map(q=>({id:q.id,chapter:q.chapter||'',difficulty:q.difficulty||'',question:q.question||'',option1:q.option1||'',option2:q.option2||'',option3:q.option3||'',option4:q.option4||'',correct_option:Number(q.correct_option),explanation:q.explanation||''}));
+ const safeMeta={grade:meta.grade||'',subject:meta.subject||'',chapter:meta.chapter||'',section:meta.section||'',difficulty:meta.difficulty||'',chapter_range:Array.isArray(meta.chapter_range)?meta.chapter_range:[],duration_minutes:Number(meta.duration_minutes)||30,chat_id:String(meta.chat_id||'')};
+ return JSON.stringify({questions:slim,meta:safeMeta}).replace(/</g,'\\u003c').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');
+}
+function escapeHtml(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function buildOfflineExamHtml(questions,meta){
- const data=JSON.stringify({questions,meta}).replace(/</g,'\\u003c');
+ const data=examJson(questions,meta),minutes=Number(meta.duration_minutes)||30;
  return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light"><title>آزمون همیار بات</title><style>
-:root{font-family:Tahoma,Arial,sans-serif;color:#18212f;background:#f3f6fb}*{box-sizing:border-box}body{margin:0;padding:clamp(8px,2vw,20px);background:#f3f6fb}.wrap{max-width:980px;margin:auto}.top,.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:clamp(12px,2vw,18px);margin-bottom:13px;box-shadow:0 2px 8px #0f172a08}.top{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}.muted{color:#64748b;font-size:13px;line-height:1.8}.timer{font-weight:bold;color:#b42318;font-size:clamp(18px,4vw,23px);direction:ltr}.watermark{position:fixed;z-index:5;top:7px;left:7px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:6px 9px;font-size:10px;color:#334155;opacity:.92;pointer-events:none;direction:ltr}.brand{font-weight:bold;color:#1769aa}.progress{height:8px;background:#e8eef5;border-radius:8px;overflow:hidden;margin-top:10px}.bar{height:100%;background:#1769aa;width:0}.qtitle{font-weight:bold;line-height:2;white-space:pre-wrap}.opts{display:grid;gap:9px;margin-top:15px}.opt{display:flex;gap:10px;align-items:flex-start;padding:12px;border:1px solid #dbe3ed;border-radius:10px;cursor:pointer;line-height:1.9;min-width:0}.opt.selected{border-color:#1769aa;background:#eef6ff}.opt input{margin-top:7px;flex:0 0 auto}.actions,.nav{display:flex;gap:8px;flex-wrap:wrap;margin-top:15px}button{border:0;border-radius:9px;padding:11px 15px;background:#1769aa;color:white;cursor:pointer;font:inherit;min-height:42px}button.secondary{background:#e5eef8;color:#234}button:disabled{opacity:.45;cursor:not-allowed}.nav button{min-width:40px;padding:8px}.nav .done{background:#13845b}.nav .current{outline:3px solid #93c5fd}.result{font-size:clamp(17px,3vw,21px);font-weight:bold;line-height:2}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:14px 0}.stat{padding:10px;border-radius:10px;background:#f8fafc;text-align:center;border:1px solid #e2e8f0}.stat b{display:block;font-size:20px}.review-item{border:1px solid #e2e8f0;border-right:6px solid #94a3b8;border-radius:12px;padding:13px;margin:10px 0;background:#fff;break-inside:avoid}.review-item.correct{border-right-color:#16a34a;background:#f0fdf4}.review-item.wrong{border-right-color:#dc2626;background:#fef2f2}.review-item.unanswered{border-right-color:#94a3b8;background:#f1f5f9}.level{display:inline-block;font-size:12px;padding:3px 8px;border-radius:20px;background:#e2e8f0;color:#334155;margin:0 4px}.explain{background:#f8fafc;border-right:3px solid #13845b;padding:10px;margin-top:9px;white-space:pre-wrap;line-height:1.9;overflow-wrap:anywhere}.hidden{display:none}.qtext{overflow-wrap:anywhere;white-space:pre-wrap;line-height:2}.math{direction:ltr;unicode-bidi:isolate;display:inline-flex;align-items:center;gap:1px;max-width:100%;vertical-align:middle;overflow-x:auto;font-family:'Cambria Math',Cambria,serif;font-size:1.13em}.frac{display:inline-flex;flex-direction:column;vertical-align:middle;text-align:center;line-height:1.15;margin:0 2px}.frac>span:first-child{border-bottom:1px solid currentColor;padding:0 3px 2px}.frac>span:last-child{padding:2px 3px 0}.radical{display:inline-flex;align-items:center}.radical>span{border-top:1px solid currentColor;padding:1px 3px 0}.textext{font-family:Tahoma,Arial,sans-serif;font-size:.9em}.math sup,.math sub{font-size:.72em;line-height:0;position:relative;vertical-align:baseline}.math sup{top:-.55em}.math sub{bottom:-.2em}.footer{position:relative;text-align:center;padding:20px 8px 36px}.footer .chatid{position:absolute;left:8px;bottom:6px;font-size:10px;direction:ltr;color:#64748b}.summaryline{line-height:2}.print-only{display:none}
+${EXAM_MATH_CSS}
+:root{font-family:Tahoma,Arial,sans-serif;color:#18212f;background:#f3f6fb}*{box-sizing:border-box}body{margin:0;padding:clamp(8px,2vw,20px);background:#f3f6fb}.wrap{max-width:980px;margin:auto}.top,.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:clamp(12px,2vw,18px);margin-bottom:13px;box-shadow:0 2px 8px #0f172a08}.top{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}.muted{color:#64748b;font-size:13px;line-height:1.8}.timer{font-weight:bold;color:#b42318;font-size:clamp(18px,4vw,23px);direction:ltr}.watermark{position:fixed;z-index:5;top:7px;left:7px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:6px 9px;font-size:10px;color:#334155;opacity:.92;pointer-events:none;direction:ltr}.brand{font-weight:bold;color:#1769aa}.progress{height:8px;background:#e8eef5;border-radius:8px;overflow:hidden;margin-top:10px}.bar{height:100%;background:#1769aa;width:0}.qtitle{font-weight:bold;line-height:2;white-space:pre-wrap}.opts{display:grid;gap:9px;margin-top:15px}.opt{display:flex;gap:10px;align-items:flex-start;padding:12px;border:1px solid #dbe3ed;border-radius:10px;cursor:pointer;line-height:1.9;min-width:0}.opt.selected{border-color:#1769aa;background:#eef6ff}.opt input{margin-top:7px;flex:0 0 auto}.actions,.nav{display:flex;gap:8px;flex-wrap:wrap;margin-top:15px}button{border:0;border-radius:9px;padding:11px 15px;background:#1769aa;color:white;cursor:pointer;font:inherit;min-height:42px}button.secondary{background:#e5eef8;color:#234}button:disabled{opacity:.45;cursor:not-allowed}.nav button{min-width:40px;padding:8px}.nav .done{background:#13845b}.nav .current{outline:3px solid #93c5fd}.result{font-size:clamp(17px,3vw,21px);font-weight:bold;line-height:2}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:14px 0}.stat{padding:10px;border-radius:10px;background:#f8fafc;text-align:center;border:1px solid #e2e8f0}.stat b{display:block;font-size:20px}.review-item{border:1px solid #e2e8f0;border-right:6px solid #94a3b8;border-radius:12px;padding:13px;margin:10px 0;background:#fff;break-inside:avoid}.review-item.correct{border-right-color:#16a34a;background:#f0fdf4}.review-item.wrong{border-right-color:#dc2626;background:#fef2f2}.review-item.unanswered{border-right-color:#94a3b8;background:#f1f5f9}.level{display:inline-block;font-size:12px;padding:3px 8px;border-radius:20px;background:#e2e8f0;color:#334155;margin:0 4px}.explain{background:#f8fafc;border-right:3px solid #13845b;padding:10px;margin-top:9px;white-space:pre-wrap;line-height:1.9;overflow-wrap:anywhere}.hidden{display:none}.qtext{overflow-wrap:anywhere;white-space:pre-wrap;line-height:2}.footer{position:relative;text-align:center;padding:20px 8px 36px}.footer .chatid{position:absolute;left:8px;bottom:6px;font-size:10px;direction:ltr;color:#64748b}.summaryline{line-height:2}.print-only{display:none}
 @media(max-width:600px){body{padding:7px}.top,.card{border-radius:11px;padding:12px}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.actions button{flex:1 1 42%;padding:10px 8px}.nav button{min-width:36px}.watermark{top:4px;left:4px;font-size:9px;padding:4px 6px}.muted{font-size:12px}}
 @media print{@page{size:A4;margin:12mm}body{padding:0;background:#fff;color:#000}.wrap{max-width:none}.top,.card{box-shadow:none;border-color:#bbb;break-inside:avoid}.watermark{position:fixed;top:0;left:0;border:1px solid #777;opacity:1}.actions,.nav,#exam{display:none!important}#result{display:block!important}.review-item{break-inside:avoid}.footer{padding-bottom:20px}.print-only{display:block}button{display:none!important}}
+.qno{font-weight:bold}.qtitle .qtext{display:block}.confirm{margin-top:12px;padding:12px;border:1px solid #fcd34d;background:#fffbeb;border-radius:10px;line-height:2}.confirm button{margin:4px 4px 0 0}.otext{min-width:0}
 </style></head><body><div class="watermark">@hamyarr_bot · ID: ${escapeHtml(meta.chat_id||'نامشخص')}</div><main class="wrap"><header class="top"><div><div class="brand">همیار بات | @hamyarr_bot</div><h2 style="margin:5px 0 6px">آزمون اختصاصی شما</h2><div class="muted" id="meta"></div><div class="muted">شناسه دانش‌آموز: <b>${escapeHtml(meta.chat_id||'نامشخص')}</b></div></div><div><div class="muted">زمان باقی‌مانده</div><div class="timer" id="timer">--:--</div></div></header>
-<section class="top"><div style="flex:1"><div id="progressText" class="muted"></div><div class="progress"><div class="bar" id="bar"></div></div></div><div class="muted" id="answered"></div></section><section class="card" id="exam"><div class="muted" id="number"></div><p class="qtitle qtext" id="question"></p><div class="opts" id="options"></div><div class="actions"><button class="secondary" id="prev">قبلی</button><button id="next">بعدی</button><button class="secondary" id="submit">پایان آزمون و مشاهده نتیجه</button></div></section><section class="card"><strong>رفتن به سؤال</strong><div class="nav" id="nav"></div></section><section class="card hidden" id="result"><div class="result" id="score"></div><div class="stats" id="stats"></div><p class="summaryline" id="typeSummary"></p><p class="muted">پاسخ‌نامه: سبز = درست، قرمز = اشتباه، خاکستری = بدون پاسخ</p><div id="review"></div><div class="actions"><button onclick="window.print()">🖨 چاپ نتیجه</button></div></section><footer class="muted footer"><div class="brand">همیار بات | @hamyarr_bot</div>این آزمون توسط دستیار هوشمند دانش‌آموز ایرانی ساخته شده است.<span class="chatid">Chat ID: ${escapeHtml(meta.chat_id||'نامشخص')}</span></footer></main>
-<script>const DATA=${data};let index=0,answers={},finished=false;const $=id=>document.getElementById(id);$('meta').textContent=[DATA.meta.grade,DATA.meta.subject,DATA.meta.chapter||'همه فصل‌ها',DATA.meta.section||'همه بخش‌ها',DATA.meta.difficulty||'همه سطح‌ها'].filter(Boolean).join(' | ')+' — '+DATA.questions.length+' سؤال';
-function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function texMath(src){
- const input=String(src||'').trim(),slash=String.fromCharCode(92),symbols={times:'×',cdot:'·',div:'÷',pm:'±',mp:'∓',leq:'≤',le:'≤',geq:'≥',ge:'≥',neq:'≠',ne:'≠',approx:'≈',pi:'π',theta:'θ',alpha:'α',beta:'β',gamma:'γ',Delta:'Δ',delta:'δ',infty:'∞',sum:'∑',prod:'∏',int:'∫',rightarrow:'→',leftarrow:'←',Rightarrow:'⇒',in:'∈',notin:'∉',subset:'⊂',cup:'∪',cap:'∩',degree:'°'};
- let i=0;
- const group=()=>{while(/\\s/.test(input[i]||''))i++;if(input[i]==='{'){i++;const v=until('}');if(input[i]==='}')i++;return v}return atom()};
- const until=end=>{let out='';while(i<input.length&&input[i]!==end)out+=atom();return out};
- const atom=()=>{
-  const c=input[i++];if(!c)return '';
-  if(c==='{'){const v=until('}');if(input[i]==='}')i++;return v}
-  if(c==='}')return '';
-  if(c==='^'||c==='_'){const v=group();return c==='^'?'<sup>'+v+'</sup>':'<sub>'+v+'</sub>'}
-  if(c===slash){if(i>=input.length)return '';if(input[i]==='{'){i++;return '{'}if(input[i]==='}'){i++;return '}'}if(input[i]==='\\\\'){i++;return '<br>'}const m=input.slice(i).match(/^[A-Za-z]+/);if(!m){const x=input[i++];return esc(x)}i+=m[0].length;const cmd=m[0];
-   if(cmd==='frac'||cmd==='dfrac'||cmd==='tfrac'){const n=group(),d=group();return '<span class="frac"><span>'+n+'</span><span>'+d+'</span></span>'}
-   if(cmd==='sqrt'){let degree='';if(input[i]==='['){i++;degree=until(']');if(input[i]===']')i++}const v=group();return '<span class="radical">'+(degree?'<sup>'+degree+'</sup>':'')+'√<span>'+v+'</span></span>'}
-   if(['text','mathrm','mathbf','mathit','operatorname'].includes(cmd))return '<span class="textext">'+group()+'</span>';
-   if(cmd==='left'||cmd==='right')return '';
-   if(cmd==='quad')return '&nbsp;&nbsp;';if(cmd==='qquad')return '&nbsp;&nbsp;&nbsp;&nbsp;';
-   if(cmd==='log'||cmd==='ln'||cmd==='sin'||cmd==='cos'||cmd==='tan'||cmd==='lim'||cmd==='max'||cmd==='min')return cmd;
-   return symbols[cmd]||esc(cmd);
-  }
-  return c==='\\n'?'<br>':esc(c);
- };
- let out='';while(i<input.length)out+=atom();return '<span class="math" dir="ltr">'+out+'</span>';
+<section class="top"><div style="flex:1"><div id="progressText" class="muted"></div><div class="progress"><div class="bar" id="bar"></div></div></div><div class="muted" id="answered"></div></section><section class="card" id="exam"><div class="muted" id="number"></div><p class="qtitle qtext" id="question"></p><div class="opts" id="options"></div><div class="actions"><button class="secondary" id="prev">قبلی</button><button id="next">بعدی</button><button class="secondary" id="submit">پایان آزمون و مشاهده نتیجه</button></div><div class="confirm hidden" id="confirmBox"><div id="confirmText"></div><button id="confirmYes">بله، پایان آزمون</button><button class="secondary" id="confirmNo">ادامه آزمون</button></div></section><section class="card"><strong>رفتن به سؤال</strong><div class="nav" id="nav"></div></section><section class="card hidden" id="result"><div class="result" id="score"></div><div class="stats" id="stats"></div><p class="summaryline" id="typeSummary"></p><p class="muted">پاسخ‌نامه: سبز = درست، قرمز = اشتباه، خاکستری = بدون پاسخ</p><div id="review"></div><div class="actions"><button onclick="window.print()">🖨 چاپ نتیجه</button></div></section><footer class="muted footer"><div class="brand">همیار بات | @hamyarr_bot</div>این آزمون توسط دستیار هوشمند دانش‌آموز ایرانی ساخته شده است.<span class="chatid">Chat ID: ${escapeHtml(meta.chat_id||'نامشخص')}</span></footer></main>
+<script>const DATA=${data};const DURATION_MIN=${minutes};</script>
+<script>${EXAM_MATH_JS}${EXAM_APP_JS}</script></body></html>`;
 }
-function rich(el,text){const slash=String.fromCharCode(92);const raw=String(text??'').replaceAll(slash+'(','$').replaceAll(slash+')','$').replaceAll(slash+'[','$$').replaceAll(slash+']','$$');const re=/\\$\\$([\\s\\S]+?)\\$\\$|\\$([^$\\n]+)\\$/g;let last=0,m,out='',found=false;while((m=re.exec(raw))){found=true;out+=esc(raw.slice(last,m.index)).split(String.fromCharCode(10)).join('<br>');out+=texMath(m[1]||m[2]);last=re.lastIndex}out+=esc(raw.slice(last)).split(String.fromCharCode(10)).join('<br>');if(!found&&!/[\\u0600-\\u06FF]/.test(raw)&&/\\\\(frac|dfrac|tfrac|sqrt|times|cdot)|\\^|_/.test(raw))out=texMath(raw);el.innerHTML=out}
-function render(){const q=DATA.questions[index];$('number').textContent='سؤال '+(index+1)+' از '+DATA.questions.length;rich($('question'),q.question);$('options').innerHTML='';for(let n=1;n<=4;n++){const label=document.createElement('label');label.className='opt'+(answers[q.id]===n?' selected':'');const radio=document.createElement('input');radio.type='radio';radio.name='answer';radio.checked=answers[q.id]===n;radio.disabled=finished;radio.onchange=()=>{answers[q.id]=n;render()};const span=document.createElement('span');rich(span,q['option'+n]);label.append(radio,span);$('options').append(label)}$('prev').disabled=index===0||finished;$('next').disabled=index===DATA.questions.length-1||finished;$('submit').classList.toggle('hidden',finished);$('bar').style.width=((index+1)/DATA.questions.length*100)+'%';$('answered').textContent='پاسخ‌داده‌شده: '+Object.keys(answers).length+' / '+DATA.questions.length;$('nav').innerHTML='';DATA.questions.forEach((x,i)=>{const b=document.createElement('button');b.textContent=i+1;b.className=(answers[x.id]?'done ':'')+(i===index?'current':'');b.disabled=finished;b.onclick=()=>{index=i;render()};$('nav').append(b)})}
-$('prev').onclick=()=>{if(index>0){index--;render()}};$('next').onclick=()=>{if(index<DATA.questions.length-1){index++;render()}};function finish(auto=false){if(finished)return;if(!auto&&!confirm('آزمون پایان یابد و نتیجه نمایش داده شود؟'))return;finished=true;clearInterval(clock);let correct=0,wrong=0,unanswered=0;const levels={'آسان':0,'متوسط':0,'سخت':0};DATA.questions.forEach(q=>{if(levels[q.difficulty]!==undefined)levels[q.difficulty]++;if(!answers[q.id])unanswered++;else if(answers[q.id]===Number(q.correct_option))correct++;else wrong++});const pct=Math.round(correct/DATA.questions.length*100);$('exam').classList.add('hidden');$('result').classList.remove('hidden');$('score').textContent='درصد کسب‌شده: '+pct+'٪';$('stats').innerHTML=[['کل سؤال‌ها',DATA.questions.length],['درست',correct],['اشتباه',wrong],['بدون پاسخ',unanswered]].map(([a,b])=>'<div class="stat"><span class="muted">'+a+'</span><b>'+b+'</b></div>').join('');$('typeSummary').textContent='توزیع سطح سؤالات: آسان '+levels['آسان']+' · متوسط '+levels['متوسط']+' · سخت '+levels['سخت'];$('review').innerHTML='';DATA.questions.forEach((q,i)=>{const status=!answers[q.id]?'unanswered':answers[q.id]===Number(q.correct_option)?'correct':'wrong';const box=document.createElement('div');box.className='review-item '+status;const title=document.createElement('div');title.className='qtitle';rich(title,'سؤال '+(i+1)+' — '+q.question);const level=document.createElement('span');level.className='level';level.textContent='سطح: '+(q.difficulty||'نامشخص');const ans=document.createElement('p');ans.textContent='وضعیت: '+(status==='correct'?'پاسخ درست':status==='wrong'?'پاسخ اشتباه':'بدون پاسخ')+' | پاسخ شما: '+(answers[q.id]?'گزینه '+answers[q.id]:'—')+' | پاسخ صحیح: گزینه '+q.correct_option;const exp=document.createElement('div');exp.className='explain';rich(exp,q.explanation||'توضیحی برای این سؤال ثبت نشده است.');box.append(title,level,ans,exp);$('review').append(box)});$('timer').textContent='پایان';$('nav').innerHTML=''}$('submit').onclick=()=>finish(false);const durationSeconds=${Number(meta.duration_minutes)||30}*60;const timerDeadline=performance.now()+durationSeconds*1000;function tick(){if(finished)return;const seconds=Math.max(0,Math.ceil((timerDeadline-performance.now())/1000));let m=Math.floor(seconds/60),s=seconds%60;$('timer').textContent=String(m).padStart(2,'0')+':'+String(s).padStart(2,'0');if(seconds<=0){finish(true);return}}const clock=setInterval(tick,250);tick();render();</script></body></html>`;
+function buildTeacherPrintHtml(questions,meta){
+ const mathNode=(tag,cls,text)=>`<${tag} class="${cls} math-source" data-src="${esc(text)}">${esc(text).replace(/\n/g,'<br>')}</${tag}>`;
+ const rows=questions.map((q,i)=>`<article class="q"><div class="qhead">سؤال ${i+1} <span>${esc(q.difficulty||'—')}</span><small>${esc(q.chapter||'')}</small></div>${mathNode('div','question',q.question||'')}<div class="opts">${[1,2,3,4].map(n=>`<div class="opt ${Number(q.correct_option)===n?'answer':''}"><span class="lab">${FA_DIGITS[n]})</span>${mathNode('span','otxt',q['option'+n]||'')}</div>`).join('')}</div><div class="key">پاسخ صحیح: گزینه ${FA_DIGITS[Number(q.correct_option)]||'—'}${q.explanation?` | توضیح: ${mathNode('span','xtxt',q.explanation)}`:''}</div></article>`).join('');
+ const range=meta.chapter||(Array.isArray(meta.chapter_range)&&meta.chapter_range.length?`${meta.chapter_range[0]} تا ${meta.chapter_range.at(-1)}`:'همه فصل‌ها');
+ return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>آزمون چاپی همیار</title><style>${EXAM_MATH_CSS}*{box-sizing:border-box}body{font-family:Tahoma,Arial,sans-serif;color:#111;margin:0;background:#eef2f7;line-height:1.9}.sheet{max-width:210mm;margin:12px auto;background:#fff;padding:14mm 15mm;box-shadow:0 2px 18px #0002}.head{text-align:center;border-bottom:2px solid #111;padding-bottom:10px;margin-bottom:15px}.brand{font-size:12px;font-weight:bold}.title{font-size:21px;margin:5px}.meta{font-size:12px;display:flex;justify-content:space-between;flex-wrap:wrap}.fields{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0 18px;font-size:12px}.line{border-bottom:1px dotted #333;min-width:100px}.q{border:1px solid #aaa;border-radius:5px;padding:10px 12px;margin:10px 0;break-inside:avoid;page-break-inside:avoid}.qhead{font-weight:bold;border-bottom:1px solid #ddd;padding-bottom:4px;margin-bottom:6px}.qhead span{font-size:11px;background:#eee;border-radius:20px;padding:2px 7px;margin-right:8px}.qhead small{float:left;font-weight:normal}.question{font-weight:bold;overflow-wrap:anywhere}.opts{margin:6px 0 0}.opt{display:flex;gap:8px;padding:1px 4px;overflow-wrap:anywhere}.lab{flex:0 0 auto;font-weight:bold}.otxt{min-width:0}.answer{font-weight:bold;text-decoration:underline}.key{font-size:11px;border-top:1px dashed #bbb;margin-top:7px;padding-top:5px}.foot{text-align:center;border-top:1px solid #888;margin-top:16px;padding-top:7px;font-size:10px}.print{display:block;margin:12px auto;padding:10px 22px;border:0;border-radius:8px;background:#1769aa;color:white;font:inherit;cursor:pointer}@page{size:A4;margin:10mm}@media print{body{background:#fff}.sheet{width:auto;max-width:none;margin:0;padding:0;box-shadow:none}.print{display:none}.q{border-color:#777}.foot{position:static}.qhead small{float:left}}</style></head><body><button class="print" onclick="window.print()">🖨 چاپ / ذخیره به PDF</button><main class="sheet"><header class="head"><div class="brand">همیار بات | @hamyarr_bot</div><h1 class="title">آزمون ${esc(meta.subject||'')}</h1><div class="meta"><span>پایه: ${esc(meta.grade||'')}</span><span>بازه: ${esc(range)}</span><span>تعداد: ${questions.length} سؤال</span><span>شناسه: ${esc(meta.chat_id||'')}</span></div></header><div class="fields"><div>نام و نام خانوادگی: <span class="line">&nbsp;</span></div><div>تاریخ: <span class="line">&nbsp;</span></div><div>مدت آزمون: <span class="line">${Number(meta.duration_minutes||0)} دقیقه</span></div><div>نمره: <span class="line">&nbsp;</span></div></div>${rows}<footer class="foot">همیار بات | @hamyarr_bot — Chat ID: ${esc(meta.chat_id||'')}</footer></main><script>${EXAM_MATH_JS}
+document.querySelectorAll('.math-source').forEach(function(el){rich(el,el.getAttribute('data-src'))});
+</script></body></html>`;
 }
+
 
 async function adminApi(req,env,url){
   if(!env.ADMIN_DASHBOARD_KEY||req.headers.get('X-Admin-Key')!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
@@ -582,7 +725,7 @@ async function adminApi(req,env,url){
   }
   if(path==='question-filters'&&req.method==='GET'){
     const fields=['grade','subject','chapter','section','difficulty'],filters={};
-    for(let i=0;i<fields.length;i++){const f=fields[i],clauses=[],values=[];for(const prior of fields.slice(0,i)){const v=String(url.searchParams.get(prior)||'').trim();if(v){clauses.push(`${prior}=?`);values.push(v)}}const sql=`SELECT DISTINCT ${f} AS value FROM quiz_questions ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY ${f}`;const rows=await env.DB.prepare(sql).bind(...values).all();filters[f]=(rows.results||[]).map(x=>x.value).filter(Boolean)}
+    for(let i=0;i<fields.length;i++){const f=fields[i],clauses=[],values=[];for(const prior of fields.slice(0,i)){const v=String(url.searchParams.get(prior)||'').trim();if(v){clauses.push(`${prior}=?`);values.push(v)}}const sql=`SELECT DISTINCT ${f} AS value FROM quiz_questions ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY ${f}`;const rows=await env.DB.prepare(sql).bind(...values).all();filters[f]=(rows.results||[]).map(x=>x.value).filter(Boolean);if(f==='chapter')sortChapters(filters[f])}
     return json({filters});
   }
   if(path==='exam-generate'&&req.method==='POST'){
@@ -591,7 +734,7 @@ async function adminApi(req,env,url){
     if(!selected.grade||!selected.subject)return json({error:'انتخاب پایه و درس الزامی است.'},400);
     const count=Number(body.count||10),duration=Number(body.duration_minutes||30);if(!Number.isInteger(count)||count<1||count>20)return json({error:'تعداد سؤال باید بین ۱ تا ۲۰ باشد.'},400);if(!Number.isInteger(duration)||duration<1||duration>300)return json({error:'زمان آزمون باید بین ۱ تا ۳۰۰ دقیقه باشد.'},400);
     const clauses=[],values=[];for(const f of fields){if(selected[f]){clauses.push(`${f}=?`);values.push(selected[f])}}
-    const rows=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE ${clauses.join(' AND ')}`).bind(...values).all();const pool=rows.results||[];
+    const rows=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE ${clauses.join(' AND ')}`).bind(...values).all();const pool=uniqueQuestions(rows.results||[]);
     if(pool.length<count)return json({error:`برای این محدوده فقط ${pool.length} سؤال موجود است؛ تعداد درخواستی ${count} سؤال است.`,available:pool.length},422);
     for(let i=pool.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[pool[i],pool[j]]=[pool[j],pool[i]]}const chosen=pool.slice(0,count),meta={...selected,duration_minutes:duration};const document=buildOfflineExamHtml(chosen,meta);
     await log(env,null,'offline_exam_generated',`grade=${selected.grade}; subject=${selected.subject}; count=${count}`);
