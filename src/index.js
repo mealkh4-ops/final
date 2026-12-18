@@ -230,18 +230,31 @@ function uniqueQuestions(rows){const seen=new Set(),out=[];for(const q of rows){
 // یکسان‌سازی متن‌های اکسل؛ فاصله انتهایی، نیم‌فاصله و تفاوت حروف عربی/فارسی
 // نباید باعث شود گزینه‌ای که کاربر انتخاب کرده در مرحله ساخت محدوده پیدا نشود.
 function examKey(value){return String(value??'').normalize('NFKC').replace(/[يى]/g,'ی').replace(/ك/g,'ک').replace(/[\u0640]/g,'').replace(/[\u200c\u200f\ufeff]/g,' ').replace(/\s+/g,' ').trim();}
+// خواندن جفت‌های فصل/بخش از بانک و تطبیق متن در JavaScript؛
+// مقایسه مستقیم SQLite در برابر نیم‌فاصله، ي/ی، ك/ک و نویسه‌های نامرئی قابل اتکا نیست.
+async function examScopePairs(env,p){
+ const r=await env.DB.prepare("SELECT grade,subject,chapter,COALESCE(section,'') AS section,MIN(id) AS first_id FROM quiz_questions GROUP BY grade,subject,chapter,COALESCE(section,'') ORDER BY first_id").all();
+ const g=examKey(p.grade),s=examKey(p.subject);
+ return (r.results||[])
+  .filter(x=>examKey(x.grade)===g&&examKey(x.subject)===s)
+  .map(x=>({chapter:String(x.chapter??''),section:String(x.section??''),first_id:Number(x.first_id||0)}))
+  .filter(x=>x.chapter);
+}
 async function examSections(env,p,chapter){
- const r=await env.DB.prepare("SELECT TRIM(COALESCE(section,'')) AS section,MIN(id) AS first_id FROM quiz_questions WHERE TRIM(grade)=? AND TRIM(subject)=? AND TRIM(chapter)=? GROUP BY TRIM(COALESCE(section,'')) ORDER BY first_id").bind(examKey(p.grade),examKey(p.subject),examKey(chapter)).all();
- return (r.results||[]).map(x=>String(x.section??''));
+ const rows=await examScopePairs(env,p),seen=new Set(),out=[];
+ for(const x of rows){if(examKey(x.chapter)!==examKey(chapter))continue;const k=examKey(x.section);if(seen.has(k))continue;seen.add(k);out.push(x.section.trim());}
+ return out;
 }
 async function examRangePairs(env,p){
- const rows=await env.DB.prepare("SELECT TRIM(chapter) AS chapter,TRIM(COALESCE(section,'')) AS section,MIN(id) AS first_id FROM quiz_questions WHERE TRIM(grade)=? AND TRIM(subject)=? GROUP BY TRIM(chapter),TRIM(COALESCE(section,'')) ORDER BY first_id").bind(examKey(p.grade),examKey(p.subject)).all();
- const normalizedRows=(rows.results||[]).map(x=>({chapter:String(x.chapter??''),section:String(x.section??''),first_id:Number(x.first_id||0)}));
- const chapters=sortChapters([...new Set(normalizedRows.map(x=>x.chapter))]);const pairs=[];
- for(const chapter of chapters){const sections=normalizedRows.filter(x=>examKey(x.chapter)===examKey(chapter)).sort((a,b)=>a.first_id-b.first_id);for(const item of sections)pairs.push({chapter:item.chapter,section:item.section});}
+ const rows=await examScopePairs(env,p);
+ const chapters=sortChapters([...new Set(rows.map(x=>x.chapter))]),pairs=[];
+ for(const chapter of chapters){const sections=rows.filter(x=>examKey(x.chapter)===examKey(chapter)).sort((a,b)=>a.first_id-b.first_id);for(const item of sections)pairs.push({chapter:item.chapter,section:item.section});}
  const findPair=(chapter,section)=>pairs.findIndex(x=>examKey(x.chapter)===examKey(chapter)&&examKey(x.section)===examKey(section));
  const start=findPair(p.chapter_start,p.section_start),end=findPair(p.chapter_end,p.section_end);
- if(start<0||end<0||end<start){throw Error(`محدوده انتخاب‌شده در بانک سؤال پیدا نشد. شروع: فصل «${p.chapter_start||'—'}»، بخش «${p.section_start||'—'}»؛ پایان: فصل «${p.chapter_end||'—'}»، بخش «${p.section_end||'—'}». لطفاً فایل اکسل و مقادیر فصل/بخش را بررسی کنید.`);}
+ if(start<0||end<0||end<start){
+  const chaptersFound=[...new Set(rows.map(x=>x.chapter))].join('، ')||'هیچ فصلی';
+  throw Error(`محدوده انتخاب‌شده در بانک سؤال پیدا نشد. شروع: «${p.chapter_start||'—'} / ${p.section_start||'—'}»؛ پایان: «${p.chapter_end||'—'} / ${p.section_end||'—'}». پایه/درس: «${p.grade||'—'} / ${p.subject||'—'}». فصل‌های ثبت‌شده برای این درس: ${chaptersFound}.`);
+ }
  return pairs.slice(start,end+1);
 }
 function addExamPairFilter(where,args,pairs){if(!Array.isArray(pairs)||!pairs.length)return;where.push('('+pairs.map(()=>'(chapter=? AND section=?)').join(' OR ')+')');for(const x of pairs)args.push(x.chapter,x.section);}
@@ -285,9 +298,9 @@ async function handleExamCallback(env,cid,mid,data){
     return examShow(env,cid,mid,`پایه ${p.grade} انتخاب شد.\n\nدرس موردنظر را انتخاب کنید:`,'subject',subjects.map(value=>({value,label:value})),p);
   }
   if(stage==='subject'){p.subject=selected.value;const chapters=sortChapters(await examDistinct(env,'chapter',p));if(!chapters.length)return send(env,cid,'برای این درس فصلی در بانک سؤال ثبت نشده است.');return examShow(env,cid,mid,`درس ${p.subject}\n\n۱) فصل ابتدای محدوده را انتخاب کنید:`,'chapter_start',chapters.map(value=>({value,label:value})),p);}
-  if(stage==='chapter_start'){p.chapter_start=selected.value;const sections=await examSections(env,p,p.chapter_start);if(!sections.length)sections.push('');return examShow(env,cid,mid,`۲) زیرمجموعه آغازین فصل ${p.chapter_start} را انتخاب کنید:`,'section_start',[...sections.map(value=>({value,label:value||'بدون زیرمجموعه'}))],p);}
+  if(stage==='chapter_start'){p.chapter_start=selected.value;const sections=await examSections(env,p,p.chapter_start);if(!sections.length)return send(env,cid,`برای فصل «${p.chapter_start}» هیچ زیرمجموعه‌ای در بانک سؤال ثبت نشده است. فایل اکسل را بررسی کنید یا فصل دیگری انتخاب کنید.`);return examShow(env,cid,mid,`۲) زیرمجموعه آغازین فصل ${p.chapter_start} را انتخاب کنید:`,'section_start',[...sections.map(value=>({value,label:value||'بدون زیرمجموعه'}))],p);}
   if(stage==='section_start'){p.section_start=selected.value;const chapters=sortChapters(await examDistinct(env,'chapter',p));const startIndex=chapters.indexOf(p.chapter_start);return examShow(env,cid,mid,'۳) فصل انتهای محدوده را انتخاب کنید:','chapter_end',chapters.slice(startIndex).map(value=>({value,label:value})),p);}
-  if(stage==='chapter_end'){p.chapter_end=selected.value;const sections=await examSections(env,p,p.chapter_end);if(!sections.length)sections.push('');const startSame=p.chapter_end===p.chapter_start;if(startSame){const startSections=await examSections(env,p,p.chapter_start);const si=startSections.indexOf(p.section_start);const choices=sections.slice(Math.max(0,si));return examShow(env,cid,mid,`۴) زیرمجموعه پایانی فصل ${p.chapter_end} را انتخاب کنید:`,'section_end',choices.map(value=>({value,label:value||'بدون زیرمجموعه'})),p);}return examShow(env,cid,mid,`۴) زیرمجموعه پایانی فصل ${p.chapter_end} را انتخاب کنید:`,'section_end',sections.map(value=>({value,label:value||'بدون زیرمجموعه'})),p);}
+  if(stage==='chapter_end'){p.chapter_end=selected.value;const sections=await examSections(env,p,p.chapter_end);if(!sections.length)return send(env,cid,`برای فصل «${p.chapter_end}» هیچ زیرمجموعه‌ای در بانک سؤال ثبت نشده است. فایل اکسل را بررسی کنید یا فصل دیگری انتخاب کنید.`);const startSame=p.chapter_end===p.chapter_start;if(startSame){const startSections=await examSections(env,p,p.chapter_start);const si=startSections.indexOf(p.section_start);const choices=sections.slice(Math.max(0,si));return examShow(env,cid,mid,`۴) زیرمجموعه پایانی فصل ${p.chapter_end} را انتخاب کنید:`,'section_end',choices.map(value=>({value,label:value||'بدون زیرمجموعه'})),p);}return examShow(env,cid,mid,`۴) زیرمجموعه پایانی فصل ${p.chapter_end} را انتخاب کنید:`,'section_end',sections.map(value=>({value,label:value||'بدون زیرمجموعه'})),p);}
   if(stage==='section_end'){
     p.section_end=selected.value;try{p.range_pairs=await examRangePairs(env,p);}catch(e){return send(env,cid,e.message||'محدوده معتبر نیست.');}p.chapter_range=[...new Set(p.range_pairs.map(x=>x.chapter))];
     const levels=[{value:'',label:'همه سطح‌ها'},{value:'آسان',label:'آسان'},{value:'متوسط',label:'متوسط'},{value:'سخت',label:'سخت'}];
