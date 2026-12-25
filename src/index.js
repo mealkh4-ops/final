@@ -1,3 +1,4 @@
+import SAHEL_B64 from './sahel-font.js';
 import { PDFDocument } from 'pdf-lib';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
@@ -587,6 +588,8 @@ async function importQuestionFile(req,env){
 // ===== ساخت فایل HTML آزمون (دانش‌آموز و چاپی معلم) =====
 // موتور نمایش فرمول و منطق صفحه به‌صورت String.raw نگه‌داری می‌شود تا نیازی به دوبار escape کردن \ نباشد.
 // هر دو خروجی (آفلاین دانش‌آموز و چاپی معلم) از همین موتور مشترک استفاده می‌کنند.
+const SAHEL_FACE=`@font-face{font-family:SahelX;src:url(data:font/ttf;base64,${SAHEL_B64}) format('truetype');font-display:swap}`;
+const MATHJAX_TAG=`<script>window.MathJax={svg:{fontCache:'local'},startup:{typeset:false,ready:function(){MathJax.startup.defaultReady();if(window.upgradeMath)upgradeMath(document)}}}</script><script async src="https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js"></script>`;
 const EXAM_MATH_CSS=`.math{direction:ltr;unicode-bidi:isolate;display:inline-block;vertical-align:-.18em;max-width:100%;overflow-x:auto;white-space:normal;font-family:'Cambria Math','STIX Two Math',Cambria,serif;font-size:1.16em;line-height:1.65;padding:0 .12em;margin:0 .08em;color:#172554}.frac{display:inline-flex;flex-direction:column;justify-content:center;vertical-align:middle;text-align:center;line-height:1.05;margin:0 3px;min-width:1.05em}.frac>span:first-child{border-bottom:1.4px solid currentColor;padding:0 4px 3px}.frac>span:last-child{padding:3px 4px 0}.radical{display:inline-flex;align-items:center;vertical-align:middle}.radical>span{border-top:1.4px solid currentColor;padding:2px 4px 0}.ovl{border-top:1.4px solid currentColor}.textext{font-family:Tahoma,Arial,sans-serif;font-size:.9em}.math sup,.math sub{font-size:.72em;line-height:0;position:relative;vertical-align:baseline}.math sup{top:-.58em}.math sub{bottom:-.22em}.question .math,.qtext .math,.otext .math{white-space:normal}`;
 const EXAM_MATH_JS=String.raw`
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
@@ -638,7 +641,24 @@ function texMath(src){
  }
  var out='';
  while(pos<input.length)out+=atom();
- return '<span class="math" dir="ltr">'+out+'</span>';
+ return '<span class="math" dir="ltr" data-tex="'+esc(input)+'">'+out+'</span>';
+}
+function toTex(t){
+ var sup='⁰¹²³⁴⁵⁶⁷⁸⁹',sub='₀₁₂₃₄₅₆₇₈₉';
+ return t.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]+/g,function(m){return '^{'+m.split('').map(function(c){return sup.indexOf(c)}).join('')+'}'})
+  .replace(/[₀₁₂₃₄₅₆₇₈₉]+/g,function(m){return '_{'+m.split('').map(function(c){return sub.indexOf(c)}).join('')+'}'})
+  .replace(/√\s*(\(([^()]*)\)|[0-9]+|[A-Za-z])/g,function(m,a,b){return '\\sqrt{'+(b===undefined?a:b)+'}'})
+  .replace(/(^|[^\\])%/g,'$1\\%');
+}
+// اگر MathJax در دسترس باشد فرمول‌ها حرفه‌ای رسم می‌شوند؛ در حالت آفلاین همان موتور داخلی می‌ماند.
+function upgradeMath(root){
+ if(!window.MathJax||!MathJax.tex2svg)return;
+ root.querySelectorAll('.math[data-tex]').forEach(function(el){
+  try{var node=MathJax.tex2svg(toTex(el.getAttribute('data-tex')),{display:false});
+   if(node.querySelector('[data-mml-node="merror"]'))return;
+   el.innerHTML='';el.appendChild(node.querySelector('svg'));el.removeAttribute('data-tex');el.classList.add('mj');
+  }catch(e){}
+ });
 }
 function plainText(s){return esc(s).replace(/\n/g,'<br>')}
 var MATH_RE=/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$](?:[^$\n]*[^\s$])?)\$(?!\d)/g;
@@ -683,11 +703,13 @@ function rich(el,text){
  out+=renderBareTexInText(raw.slice(last));
  if(!found&&!hasFa&&LOOKS_LIKE_TEX.test(raw))out=texMath(raw);
  el.innerHTML=out;
+ upgradeMath(el);
 }
 `;
 const EXAM_APP_JS=String.raw`
 var index=0,answers={},finished=false,clock=null;
 function $(id){return document.getElementById(id)}
+function fa(n){return Number(n).toLocaleString('fa-IR')}
 var levelText=[DATA.meta.grade,DATA.meta.subject,DATA.meta.chapter||'همه فصل‌ها',DATA.meta.section||'همه بخش‌ها',DATA.meta.difficulty||'همه سطح‌ها'].filter(Boolean).join(' | ');
 $('meta').textContent=levelText+' — '+DATA.questions.length+' سؤال';
 function render(){
@@ -724,26 +746,43 @@ function finish(){
   if(levels[q.difficulty]!==undefined)levels[q.difficulty]++;
   if(!answers[q.id])unanswered++;else if(answers[q.id]===Number(q.correct_option))correct++;else wrong++;
  });
- var pct=Math.round(correct/DATA.questions.length*100);
- $('exam').classList.add('hidden');$('result').classList.remove('hidden');
- $('score').textContent='درصد کسب‌شده: '+pct+'٪';
- $('stats').innerHTML=[['کل سؤال‌ها',DATA.questions.length],['درست',correct],['اشتباه',wrong],['بدون پاسخ',unanswered]].map(function(r){return '<div class="stat"><span class="muted">'+r[0]+'</span><b>'+r[1]+'</b></div>'}).join('');
- $('typeSummary').textContent='توزیع سطح سؤالات: آسان '+levels['آسان']+' · متوسط '+levels['متوسط']+' · سخت '+levels['سخت'];
- $('review').innerHTML='';
+ var total=DATA.questions.length,pct=Math.round(correct/total*100);
+ ['exam','navCard','progressCard'].forEach(function(id){$(id).classList.add('hidden')});
+ $('result').classList.remove('hidden');
+ var color=pct>=70?'#0f9f6e':pct>=40?'#d98a04':'#d9364c';
+ var msg=pct>=90?'درخشان بود!':pct>=70?'عالی پیش رفتی':pct>=40?'خوب است، جای رشد داری':'با مرور دوباره قوی‌تر می‌شوی';
+ $('result').style.setProperty('--tone',color);
+ $('msg').textContent=msg;
+ $('stats').innerHTML=[['درست',correct,'ok'],['اشتباه',wrong,'no'],['بی‌پاسخ',unanswered,'na']].map(function(r,i){return '<div class="stat '+r[2]+'" style="animation-delay:'+(.5+i*.15)+'s"><b>'+fa(r[1])+'</b>'+r[0]+'</div>'}).join('');
+ $('typeSummary').textContent='سطح سؤال‌ها: آسان '+fa(levels['آسان'])+'، متوسط '+fa(levels['متوسط'])+'، سخت '+fa(levels['سخت']);
+ var groups={wrong:[],correct:[],unanswered:[]};
  DATA.questions.forEach(function(q,i){
-  var status=!answers[q.id]?'unanswered':answers[q.id]===Number(q.correct_option)?'correct':'wrong';
-  var box=document.createElement('div');box.className='review-item '+status;
+  var mine=answers[q.id],right=Number(q.correct_option),status=!mine?'unanswered':mine===right?'correct':'wrong';
+  var box=document.createElement('article');box.className='review-item '+status;
   var head=document.createElement('div');head.className='qtitle';
-  var no=document.createElement('span');no.className='qno';no.textContent='سؤال '+(i+1);
-  var body=document.createElement('div');body.className='qtext';rich(body,q.question);
-  head.appendChild(no);head.appendChild(body);
-  var level=document.createElement('span');level.className='level';level.textContent='سطح: '+(q.difficulty||'نامشخص');
-  var ans=document.createElement('p');
-  ans.textContent='وضعیت: '+(status==='correct'?'پاسخ درست':status==='wrong'?'پاسخ اشتباه':'بدون پاسخ')+' | پاسخ شما: '+(answers[q.id]?'گزینه '+answers[q.id]:'—')+' | پاسخ صحیح: گزینه '+q.correct_option;
-  var exp=document.createElement('div');exp.className='explain';rich(exp,q.explanation||'توضیحی برای این سؤال ثبت نشده است.');
-  box.appendChild(head);box.appendChild(level);box.appendChild(ans);box.appendChild(exp);$('review').appendChild(box);
+  head.innerHTML='<span class="qno">سؤال '+fa(i+1)+'</span><div class="qtext"></div>';
+  rich(head.lastChild,q.question);box.appendChild(head);
+  function line(cls,label,n){var p=document.createElement('div');p.className='ansline '+cls;p.innerHTML='<b>'+label+'</b><div class="otext"></div>';rich(p.lastChild,q['option'+n]);box.appendChild(p)}
+  if(status==='wrong')line('no','✗ پاسخ تو',mine);
+  line('ok',status==='correct'?'✓ پاسخ تو':'✓ پاسخ درست',right);
+  if(q.explanation){var exp=document.createElement('div');exp.className='explain';rich(exp,q.explanation);box.appendChild(exp)}
+  groups[status].push(box);
  });
- $('timer').textContent='پایان';$('nav').innerHTML='';
+ var tabs=[['wrong','پاسخ‌های اشتباه'],['correct','پاسخ‌های درست'],['unanswered','بی‌پاسخ']].filter(function(t){return t[0]!=='unanswered'||unanswered});
+ $('review').innerHTML='';$('tabs').innerHTML='';
+ function show(key){tabs.forEach(function(t){$('sec-'+t[0]).classList.toggle('off',t[0]!==key);$('tab-'+t[0]).setAttribute('aria-selected',t[0]===key)})}
+ tabs.forEach(function(t){
+  var btn=document.createElement('button');btn.id='tab-'+t[0];btn.className='tab';btn.setAttribute('role','tab');btn.textContent=t[1]+' ('+fa(groups[t[0]].length)+')';btn.onclick=function(){show(t[0])};$('tabs').appendChild(btn);
+  var sec=document.createElement('section');sec.id='sec-'+t[0];sec.className='sec';sec.innerHTML='<h3>'+t[1]+'</h3>';
+  if(!groups[t[0]].length)sec.insertAdjacentHTML('beforeend','<p class="muted">'+(t[0]==='wrong'?'هیچ پاسخ اشتباهی نداری.':'در این بخش سؤالی نیست.')+'</p>');
+  groups[t[0]].forEach(function(x){sec.appendChild(x)});$('review').appendChild(sec);
+ });
+ show(wrong?'wrong':'correct');
+ var still=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches,t0=null;
+ function step(t){if(!t0)t0=t;var k=still?1:Math.min(1,(t-t0)/1600),v=pct*(1-Math.pow(1-k,3));$('pct').textContent=fa(Math.round(v))+'٪';$('arc').style.strokeDashoffset=100-v;if(k<1)requestAnimationFrame(step)}
+ requestAnimationFrame(step);
+ if(pct>=70&&!still)for(var i=0;i<70;i++){var c=document.createElement('i');c.className='confetti';c.style.left=Math.random()*100+'vw';c.style.background=['#2563eb','#0f9f6e','#f59e0b','#e11d74'][i%4];c.style.animationDelay=Math.random()*1.2+'s';document.body.appendChild(c);setTimeout(function(n){n.remove()},4800,c)}
+ $('timer').textContent='پایان';window.scrollTo(0,0);
 }
 $('submit').onclick=function(){
  var left=DATA.questions.length-Object.keys(answers).length;
@@ -773,24 +812,49 @@ function buildOfflineExamHtml(questions,meta){
  const data=examJson(questions,meta),minutes=Number(meta.duration_minutes)||30;
  return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light"><title>آزمون همیار بات</title><style>
 ${EXAM_MATH_CSS}
-@font-face{font-family:Sahel;src:local('Sahel'),local('Sahel FD');font-display:swap}:root{font-family:Sahel,Tahoma,Arial,sans-serif;color:#172033;background:#f1f5f9}*{box-sizing:border-box}body{margin:0;padding:clamp(9px,2.2vw,22px);background:radial-gradient(ellipse at 12% 0%,#dbeafe 0,transparent 34%),linear-gradient(145deg,#f8fafc,#eef3f9)}.wrap{max-width:980px;margin:auto}.top,.card{background:rgba(255,255,255,.96);border:1px solid #e2e8f0;border-radius:18px;padding:clamp(14px,2.3vw,22px);margin-bottom:15px;box-shadow:0 8px 24px #0f172a0a}.top:first-of-type{border-top:4px solid #2563eb}.top{display:flex;justify-content:space-between;gap:14px;align-items:center;flex-wrap:wrap}.muted{color:#64748b;font-size:13px;line-height:1.9}.timer{font-weight:800;color:#b42318;font-size:clamp(19px,4vw,25px);direction:ltr;background:#fff1f2;border:1px solid #fecdd3;border-radius:12px;padding:7px 13px}.watermark{position:fixed;z-index:5;top:8px;left:8px;background:#fff;border:1px solid #cbd5e1;border-radius:9px;padding:6px 10px;font-size:10px;color:#334155;box-shadow:0 3px 12px #0f172a12;opacity:.96;pointer-events:none;direction:ltr}.brand{font-weight:800;color:#1d4ed8;letter-spacing:-.2px}.progress{height:9px;background:#e8eef5;border-radius:99px;overflow:hidden;margin-top:11px}.bar{height:100%;background:linear-gradient(90deg,#0f766e,#2563eb);width:0;border-radius:99px;transition:width .2s ease}.qtitle{font-weight:800;line-height:2.15;white-space:pre-wrap;color:#172554}.opts{display:grid;gap:10px;margin-top:17px}.opt{display:flex;gap:11px;align-items:flex-start;padding:13px 14px;border:1px solid #dbe3ed;border-radius:13px;cursor:pointer;line-height:2;min-width:0;background:#fff;transition:border-color .15s,background .15s,transform .15s}.opt:hover{border-color:#93c5fd;background:#f8fbff}.opt.selected{border-color:#2563eb;background:#eff6ff;box-shadow:0 0 0 2px #dbeafe inset}.opt input{margin-top:9px;flex:0 0 auto;accent-color:#2563eb}.actions,.nav{display:flex;gap:9px;flex-wrap:wrap;margin-top:17px}button{border:0;border-radius:11px;padding:11px 17px;background:linear-gradient(135deg,#2563eb,#1d4ed8);color:white;cursor:pointer;font:inherit;font-weight:700;min-height:43px;box-shadow:0 3px 8px #1d4ed822;transition:filter .15s,transform .15s}button:hover:not(:disabled){filter:brightness(1.04);transform:translateY(-1px)}button.secondary{background:#e8eef7;color:#26364d;box-shadow:none}button:disabled{opacity:.45;cursor:not-allowed;transform:none}.nav button{min-width:41px;padding:8px 10px;box-shadow:none}.nav .done{background:#0f766e}.nav .current{outline:3px solid #bfdbfe}.result{font-size:clamp(17px,3vw,21px);font-weight:800;line-height:2;color:#14532d}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin:15px 0}.stat{padding:12px;border-radius:13px;background:linear-gradient(180deg,#fff,#f8fafc);text-align:center;border:1px solid #e2e8f0}.stat b{display:block;font-size:21px;color:#1e3a8a}.review-item{border:1px solid #e2e8f0;border-right:6px solid #94a3b8;border-radius:14px;padding:14px;margin:11px 0;background:#fff;break-inside:avoid;box-shadow:0 3px 12px #0f172a08}.review-item.correct{border-right-color:#16a34a;background:#f0fdf4}.review-item.wrong{border-right-color:#dc2626;background:#fef2f2}.review-item.unanswered{border-right-color:#94a3b8;background:#f1f5f9}.level{display:inline-block;font-size:12px;padding:4px 9px;border-radius:20px;background:#e2e8f0;color:#334155;margin:0 4px}.explain{background:#f8fafc;border-right:3px solid #0f766e;padding:11px 13px;margin-top:10px;border-radius:9px;white-space:pre-wrap;line-height:2;overflow-wrap:anywhere}.hidden{display:none}.qtext{overflow-wrap:anywhere;white-space:pre-wrap;line-height:2.15}.footer{position:relative;text-align:center;padding:22px 8px 38px}.footer .chatid{position:absolute;left:8px;bottom:6px;font-size:10px;direction:ltr;color:#64748b}.summaryline{line-height:2}.print-only{display:none}
+${SAHEL_FACE}:root{font-family:SahelX,Tahoma,Arial,sans-serif;color:#172033;background:#f1f5f9}*{box-sizing:border-box}body{margin:0;padding:clamp(9px,2.2vw,22px);background:radial-gradient(ellipse at 12% 0%,#dbeafe 0,transparent 34%),linear-gradient(145deg,#f8fafc,#eef3f9)}.wrap{max-width:980px;margin:auto}.top,.card{background:rgba(255,255,255,.96);border:1px solid #e2e8f0;border-radius:18px;padding:clamp(14px,2.3vw,22px);margin-bottom:15px;box-shadow:0 8px 24px #0f172a0a}.top:first-of-type{border-top:4px solid #2563eb}.top{display:flex;justify-content:space-between;gap:14px;align-items:center;flex-wrap:wrap}.muted{color:#64748b;font-size:13px;line-height:1.9}.timer{font-weight:800;color:#b42318;font-size:clamp(19px,4vw,25px);direction:ltr;background:#fff1f2;border:1px solid #fecdd3;border-radius:12px;padding:7px 13px}.watermark{position:fixed;z-index:5;top:8px;left:8px;background:#fff;border:1px solid #cbd5e1;border-radius:9px;padding:6px 10px;font-size:10px;color:#334155;box-shadow:0 3px 12px #0f172a12;opacity:.96;pointer-events:none;direction:ltr}.brand{font-weight:800;color:#1d4ed8;letter-spacing:-.2px}.progress{height:9px;background:#e8eef5;border-radius:99px;overflow:hidden;margin-top:11px}.bar{height:100%;background:linear-gradient(90deg,#0f766e,#2563eb);width:0;border-radius:99px;transition:width .2s ease}.qtitle{font-weight:800;line-height:2.15;white-space:pre-wrap;color:#172554}.opts{display:grid;gap:10px;margin-top:17px}.opt{display:flex;gap:11px;align-items:flex-start;padding:13px 14px;border:1px solid #dbe3ed;border-radius:13px;cursor:pointer;line-height:2;min-width:0;background:#fff;transition:border-color .15s,background .15s,transform .15s}.opt:hover{border-color:#93c5fd;background:#f8fbff}.opt.selected{border-color:#2563eb;background:#eff6ff;box-shadow:0 0 0 2px #dbeafe inset}.opt input{margin-top:9px;flex:0 0 auto;accent-color:#2563eb}.actions,.nav{display:flex;gap:9px;flex-wrap:wrap;margin-top:17px}button{border:0;border-radius:11px;padding:11px 17px;background:linear-gradient(135deg,#2563eb,#1d4ed8);color:white;cursor:pointer;font:inherit;font-weight:700;min-height:43px;box-shadow:0 3px 8px #1d4ed822;transition:filter .15s,transform .15s}button:hover:not(:disabled){filter:brightness(1.04);transform:translateY(-1px)}button.secondary{background:#e8eef7;color:#26364d;box-shadow:none}button:disabled{opacity:.45;cursor:not-allowed;transform:none}.nav button{min-width:41px;padding:8px 10px;box-shadow:none}.nav .done{background:#0f766e}.nav .current{outline:3px solid #bfdbfe}.result{font-size:clamp(17px,3vw,21px);font-weight:800;line-height:2;color:#14532d}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin:15px 0}.stat{padding:12px;border-radius:13px;background:linear-gradient(180deg,#fff,#f8fafc);text-align:center;border:1px solid #e2e8f0}.stat b{display:block;font-size:21px;color:#1e3a8a}.review-item{border:1px solid #e2e8f0;border-right:6px solid #94a3b8;border-radius:14px;padding:14px;margin:11px 0;background:#fff;break-inside:avoid;box-shadow:0 3px 12px #0f172a08}.review-item.correct{border-right-color:#16a34a;background:#f0fdf4}.review-item.wrong{border-right-color:#dc2626;background:#fef2f2}.review-item.unanswered{border-right-color:#94a3b8;background:#f1f5f9}.level{display:inline-block;font-size:12px;padding:4px 9px;border-radius:20px;background:#e2e8f0;color:#334155;margin:0 4px}.explain{background:#f8fafc;border-right:3px solid #0f766e;padding:11px 13px;margin-top:10px;border-radius:9px;white-space:pre-wrap;line-height:2;overflow-wrap:anywhere}.hidden{display:none}.qtext{overflow-wrap:anywhere;white-space:pre-wrap;line-height:2.15}.footer{position:relative;text-align:center;padding:22px 8px 38px}.footer .chatid{position:absolute;left:8px;bottom:6px;font-size:10px;direction:ltr;color:#64748b}.summaryline{line-height:2}.print-only{display:none}
 @media(max-width:600px){body{padding:7px}.top,.card{border-radius:11px;padding:12px}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.actions button{flex:1 1 42%;padding:10px 8px}.nav button{min-width:36px}.watermark{top:4px;left:4px;font-size:9px;padding:4px 6px}.muted{font-size:12px}}
 @media print{@page{size:A4;margin:12mm}body{padding:0;background:#fff;color:#000}.wrap{max-width:none}.top,.card{box-shadow:none;border-color:#bbb;break-inside:avoid}.watermark{position:fixed;top:0;left:0;border:1px solid #777;opacity:1}.actions,.nav,#exam{display:none!important}#result{display:block!important}.review-item{break-inside:avoid}.footer{padding-bottom:20px}.print-only{display:block}button{display:none!important}}
 .qno{font-weight:bold}.qtitle .qtext{display:block}.confirm{margin-top:12px;padding:12px;border:1px solid #fcd34d;background:#fffbeb;border-radius:10px;line-height:2}.confirm button{margin:4px 4px 0 0}.otext{min-width:0}
+.result{text-align:center}.ring{position:relative;width:210px;margin:auto}.ring svg{width:100%;transform:rotate(-90deg)}.ring circle{fill:none;stroke-width:3}.ring .track{stroke:#e8eef5}#arc{stroke:var(--tone);stroke-linecap:round;stroke-dasharray:100;stroke-dashoffset:100}#pct{position:absolute;inset:0;display:grid;place-items:center;font-size:46px;font-weight:800;color:var(--tone)}#msg{font-size:23px;margin:10px 0}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.stat{padding:12px;border-radius:14px;animation:pop .5s both cubic-bezier(.2,1.6,.4,1)}.stat b{display:block;font-size:28px}.stat.ok,.ansline.ok{background:#e7f8f0;color:#05603a}.stat.no,.ansline.no{background:#fdecef;color:#97152a}.stat.na{background:#eef2f7;color:#475467}.tabs{display:flex;gap:8px;margin:20px 0 6px;flex-wrap:wrap}.tab{flex:1;background:#eef2f7;color:#334155;box-shadow:none}.tab[aria-selected=true]{background:#172554;color:#fff}.sec{text-align:right;animation:pop .35s both}.sec.off{display:none}.sec h3{display:none}.review-item{border:1px solid #e2e8f0;border-right:6px solid #94a3b8;border-radius:14px;padding:14px;margin:11px 0}.review-item.correct{border-right-color:#0f9f6e}.review-item.wrong{border-right-color:#d9364c}.ansline{display:flex;gap:10px;padding:8px 12px;border-radius:10px;margin-top:8px;line-height:2}.ansline b{white-space:nowrap}.confetti{position:fixed;top:-14px;width:8px;height:13px;z-index:9;pointer-events:none;animation:fall 3s ease-in forwards}@keyframes fall{to{transform:translateY(105vh) rotate(720deg)}}@keyframes pop{from{opacity:0;transform:translateY(14px) scale(.94)}}.mj svg{max-width:100%}@media(prefers-reduced-motion:reduce){*{animation:none!important}}@media print{.tabs,.confetti{display:none}.sec.off{display:block}.sec h3{display:block}*{-webkit-print-color-adjust:exact;print-color-adjust:exact;animation:none!important}}
 </style></head><body><div class="watermark">@hamyarr_bot · ID: ${escapeHtml(meta.chat_id||'نامشخص')}</div><main class="wrap"><header class="top"><div><div class="brand">همیار بات | @hamyarr_bot</div><h2 style="margin:5px 0 6px">آزمون اختصاصی شما</h2><div class="muted" id="meta"></div><div class="muted">شناسه دانش‌آموز: <b>${escapeHtml(meta.chat_id||'نامشخص')}</b></div></div><div><div class="muted">زمان باقی‌مانده</div><div class="timer" id="timer">--:--</div></div></header>
-<section class="top"><div style="flex:1"><div id="progressText" class="muted"></div><div class="progress"><div class="bar" id="bar"></div></div></div><div class="muted" id="answered"></div></section><section class="card" id="exam"><div class="muted" id="number"></div><p class="qtitle qtext" id="question"></p><div class="opts" id="options"></div><div class="actions"><button class="secondary" id="prev">قبلی</button><button id="next">بعدی</button><button class="secondary" id="submit">پایان آزمون و مشاهده نتیجه</button></div><div class="confirm hidden" id="confirmBox"><div id="confirmText"></div><button id="confirmYes">بله، پایان آزمون</button><button class="secondary" id="confirmNo">ادامه آزمون</button></div></section><section class="card"><strong>رفتن به سؤال</strong><div class="nav" id="nav"></div></section><section class="card hidden" id="result"><div class="result" id="score"></div><div class="stats" id="stats"></div><p class="summaryline" id="typeSummary"></p><p class="muted">پاسخ‌نامه: سبز = درست، قرمز = اشتباه، خاکستری = بدون پاسخ</p><div id="review"></div><div class="actions"><button onclick="window.print()">🖨 چاپ نتیجه</button></div></section><footer class="muted footer"><div class="brand">همیار بات | @hamyarr_bot</div>این آزمون توسط دستیار هوشمند دانش‌آموز ایرانی ساخته شده است.<span class="chatid">Chat ID: ${escapeHtml(meta.chat_id||'نامشخص')}</span></footer></main>
+<section class="top" id="progressCard"><div style="flex:1"><div id="progressText" class="muted"></div><div class="progress"><div class="bar" id="bar"></div></div></div><div class="muted" id="answered"></div></section><section class="card" id="exam"><div class="muted" id="number"></div><p class="qtitle qtext" id="question"></p><div class="opts" id="options"></div><div class="actions"><button class="secondary" id="prev">قبلی</button><button id="next">بعدی</button><button class="secondary" id="submit">پایان آزمون و مشاهده نتیجه</button></div><div class="confirm hidden" id="confirmBox"><div id="confirmText"></div><button id="confirmYes">بله، پایان آزمون</button><button class="secondary" id="confirmNo">ادامه آزمون</button></div></section><section class="card" id="navCard"><strong>رفتن به سؤال</strong><div class="nav" id="nav"></div></section><section class="card hidden" id="result"><div class="result"><div class="ring"><svg viewBox="0 0 36 36"><circle class="track" cx="18" cy="18" r="15.9155"/><circle id="arc" cx="18" cy="18" r="15.9155"/></svg><div id="pct">۰٪</div></div><h2 id="msg"></h2><div class="stats" id="stats"></div><p class="muted" id="typeSummary"></p><div class="tabs" id="tabs" role="tablist"></div><div id="review"></div></div><div class="actions"><button onclick="window.print()">🖨 چاپ نتیجه</button></div></section><footer class="muted footer"><div class="brand">همیار بات | @hamyarr_bot</div>این آزمون توسط دستیار هوشمند دانش‌آموز ایرانی ساخته شده است.<span class="chatid">Chat ID: ${escapeHtml(meta.chat_id||'نامشخص')}</span></footer></main>
 <script>const DATA=${data};const DURATION_MIN=${minutes};</script>
-<script>${EXAM_MATH_JS}${EXAM_APP_JS}</script></body></html>`;
+<script>${EXAM_MATH_JS}${EXAM_APP_JS}</script>${MATHJAX_TAG}</body></html>`;
 }
 function buildTeacherPrintHtml(questions,meta,answerKey=false){
- const mathNode=(tag,cls,text)=>`<${tag} class="${cls} math-source" data-src="${esc(text)}">${esc(text).replace(/\n/g,'<br>')}</${tag}>`;
- const rows=questions.map((q,i)=>answerKey?`<article class="q keyrow"><b>سؤال ${i+1}:</b> گزینه ${FA_DIGITS[Number(q.correct_option)]||'—'}${q.explanation?`<div class="explain">${mathNode('span','xtxt',q.explanation)}</div>`:''}</article>`:`<article class="q"><div class="qhead">سؤال ${i+1} <span>${esc(q.difficulty||'—')}</span><small>${esc(q.chapter||'')}</small></div>${mathNode('div','question',q.question||'')}<div class="opts">${[1,2,3,4].map(n=>`<div class="opt"><span class="lab">${FA_DIGITS[n]})</span>${mathNode('span','otxt',q['option'+n]||'')}</div>`).join('')}</div></article>`).join('');
+ const fa=n=>Number(n).toLocaleString('fa-IR');
+ const src=(tag,cls,text)=>`<${tag} class="${cls} math-source" data-src="${escapeHtml(text)}">${escapeHtml(text)}</${tag}>`;
+ // چیدمان گزینه‌ها بر اساس طول: چهارتایی، دوتایی یا زیر هم
+ const layout=q=>{const len=Math.max(...[1,2,3,4].map(n=>String(q['option'+n]||'').replace(/\\[A-Za-z]+|[{}$^_]/g,'').length));return len<=12?'c4':len<=34?'c2':'c1'};
+ const rows=questions.map((q,i)=>{const c=Number(q.correct_option);
+  if(answerKey)return `<article class="q"><div class="num">${fa(i+1)}</div><div><div class="right"><b>گزینه ${FA_DIGITS[c]||'—'}:</b> ${src('span','',q['option'+c]||'')}</div>${q.explanation?src('div','explain',q.explanation):''}</div></article>`;
+  return `<article class="q"><div class="num">${fa(i+1)}</div><div>${src('div','question',q.question||'')}<div class="opts ${layout(q)}">${[1,2,3,4].map(n=>`<div class="opt"><span class="lab">${FA_DIGITS[n]})</span>${src('span','',q['option'+n]||'')}</div>`).join('')}</div></div></article>`}).join('');
+ const bubbles=`<section class="grid">${questions.map((q,i)=>`<div><b>${fa(i+1)}</b>${[1,2,3,4].map(n=>`<span class="${answerKey&&Number(q.correct_option)===n?'on':''}">${FA_DIGITS[n]}</span>`).join('')}</div>`).join('')}</section>`;
  const range=meta.chapter||(Array.isArray(meta.chapter_range)&&meta.chapter_range.length?`${meta.chapter_range[0]} تا ${meta.chapter_range.at(-1)}`:'همه فصل‌ها');
- return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${answerKey?'پاسخ‌نامه':'آزمون چاپی'} همیار</title><style>${EXAM_MATH_CSS}*{box-sizing:border-box}@font-face{font-family:Sahel;src:local('Sahel'),local('Sahel FD')}body{font-family:Sahel,Tahoma,Arial,sans-serif;color:#111;margin:0;background:#eef2f7;line-height:1.9}.sheet{max-width:210mm;margin:12px auto;background:#fff;padding:9mm 10mm;box-shadow:0 2px 18px #0002;display:grid;grid-template-columns:1fr 1fr;gap:0 7mm}.head,.fields,.foot{grid-column:1/-1}.head{text-align:center;border-bottom:2px solid #111;padding-bottom:10px;margin-bottom:15px}.brand{font-size:12px;font-weight:bold}.title{font-size:21px;margin:5px}.meta{font-size:12px;display:flex;justify-content:space-between;flex-wrap:wrap}.fields{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0 18px;font-size:12px}.line{border-bottom:1px dotted #333;min-width:100px}.q{border:1px solid #aaa;border-radius:5px;padding:5px 7px;margin:4px 0;font-size:10px;line-height:1.55;break-inside:avoid;page-break-inside:avoid}.qhead{font-weight:bold;border-bottom:1px solid #ddd;padding-bottom:4px;margin-bottom:6px}.qhead span{font-size:11px;background:#eee;border-radius:20px;padding:2px 7px;margin-right:8px}.qhead small{float:left;font-weight:normal}.question{font-weight:bold;overflow-wrap:anywhere}.opts{margin:6px 0 0}.opt{display:flex;gap:8px;padding:1px 4px;overflow-wrap:anywhere}.lab{flex:0 0 auto;font-weight:bold}.otxt{min-width:0}.answer{font-weight:bold;text-decoration:underline}.keyrow{break-inside:avoid;padding:8px 10px}.explain{font-size:10px;margin-top:4px}.key{font-size:11px;border-top:1px dashed #bbb;margin-top:7px;padding-top:5px}.foot{text-align:center;border-top:1px solid #888;margin-top:16px;padding-top:7px;font-size:10px}.print{display:block;margin:12px auto;padding:10px 22px;border:0;border-radius:8px;background:#1769aa;color:white;font:inherit;cursor:pointer}@page{size:A4;margin:8mm}@media print{body{background:#fff}.sheet{width:auto;max-width:none;margin:0;padding:0;box-shadow:none;grid-template-columns:1fr 1fr;gap:0 5mm}.print{display:none}.q{border-color:#777}.foot{position:static}.qhead small{float:left}}</style></head><body><button class="print" onclick="window.print()">🖨 چاپ / ذخیره به PDF</button><main class="sheet"><header class="head"><div class="brand">همیار بات | @hamyarr_bot</div><h1 class="title">${answerKey?'پاسخ‌نامه معلم':'آزمون '+esc(meta.subject||'')}</h1><div class="meta"><span>پایه: ${esc(meta.grade||'')}</span><span>بازه: ${esc(range)}</span><span>تعداد: ${questions.length} سؤال</span><span>شناسه: ${esc(meta.chat_id||'')}</span></div></header>${answerKey?'':`<div class="fields"><div>نام و نام خانوادگی: <span class="line">&nbsp;</span></div><div>تاریخ: <span class="line">&nbsp;</span></div><div>نمره: <span class="line">&nbsp;</span></div></div>`}${rows}<footer class="foot">همیار بات | @hamyarr_bot — Chat ID: ${esc(meta.chat_id||'')}</footer></main><script>${EXAM_MATH_JS}
+ const title=(answerKey?'پاسخ‌نامه‌ی ':'آزمون ')+escapeHtml(meta.subject||'');
+ return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>${SAHEL_FACE}${EXAM_MATH_CSS}
+*{box-sizing:border-box}body{margin:0;background:#e5e7eb;color:#000;font-family:SahelX,Tahoma,sans-serif;font-size:11.5pt;line-height:1.9}.math{color:#000}
+.bar{display:flex;gap:8px;justify-content:center;padding:10px}.bar button{font:inherit;padding:6px 18px;border:1px solid #111;border-radius:8px;background:#fff;cursor:pointer}
+.sheet{width:210mm;min-height:297mm;margin:0 auto 20px;background:#fff;padding:12mm}
+.head{border:1.5pt solid #000;border-radius:8px;overflow:hidden}.top{display:grid;grid-template-columns:1fr 1.4fr 1fr;align-items:center;text-align:center;padding:6px 10px;font-size:10pt}h1{margin:0;font-size:17pt}
+.fields{display:grid;grid-template-columns:2fr 1fr 1fr 1fr;border-top:1pt solid #000}.fields div{padding:7px 10px;border-left:1pt solid #000;font-size:10pt}.fields div:last-child{border:0}
+.note{font-size:9.5pt;margin:6px 2px}.list.two{column-count:2;column-gap:8mm;column-rule:.5pt solid #999}.two .opts.c4{grid-template-columns:1fr 1fr}.two .opts.c2{grid-template-columns:1fr}
+.q{display:grid;grid-template-columns:8mm 1fr;gap:3mm;padding:8px 0;border-bottom:.5pt solid #bbb;break-inside:avoid}.q>div{min-width:0}.num{width:7mm;height:7mm;border:1pt solid #000;border-radius:50%;display:grid;place-items:center;font-size:10pt}
+.question,.explain{white-space:pre-line;overflow-wrap:anywhere}.question{font-weight:bold}.opts{display:grid;gap:2px 5mm;margin-top:3px}.c4{grid-template-columns:repeat(4,1fr)}.c2{grid-template-columns:1fr 1fr}.opt{display:flex;gap:2mm;min-width:0;overflow-wrap:anywhere}.explain{font-size:10pt;color:#333}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:4px 6mm;margin:12px 0;break-inside:avoid;font-size:9pt}.grid div{display:flex;gap:1.5mm;align-items:center}.grid b{width:6mm}.grid span{width:5.5mm;height:5.5mm;border:.8pt solid #000;border-radius:50%;display:grid;place-items:center;font-size:8pt}.grid span.on{background:#000;color:#fff}
+.foot{text-align:center;font-size:8.5pt;margin-top:10px}
+@page{size:A4;margin:12mm 12mm 14mm;@bottom-center{content:"صفحه " counter(page,persian) " از " counter(pages,persian);font-size:9pt}}
+@media print{body{background:#fff}.bar{display:none}.sheet{width:auto;min-height:0;margin:0;padding:0}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+</style></head><body><div class="bar"><button onclick="window.print()">چاپ یا ذخیره PDF</button><button onclick="document.querySelector('.list').classList.toggle('two')">یک / دو ستونه</button></div><main class="sheet">
+<header class="head"><div class="top"><div>پایه: ${escapeHtml(meta.grade||'')}<br>تعداد سؤال: ${fa(questions.length)}</div><h1>${title}</h1><div>محدوده: ${escapeHtml(range)}</div></div>${answerKey?'':'<div class="fields"><div>نام و نام خانوادگی:</div><div>کلاس:</div><div>تاریخ:</div><div>نمره:</div></div>'}</header>
+${answerKey?bubbles:'<p class="note">هر سؤال فقط یک گزینه‌ی درست دارد. پاسخ را در پاسخ‌برگ پایان آزمون مشخص کنید.</p>'}
+<div class="list">${rows}</div>${answerKey?'':'<h3>پاسخ‌برگ</h3>'+bubbles}
+<footer class="foot">همیار بات | @hamyarr_bot — شناسه: ${escapeHtml(meta.chat_id||'')}</footer></main>
+<script>${EXAM_MATH_JS}
 document.querySelectorAll('.math-source').forEach(function(el){rich(el,el.getAttribute('data-src'))});
-</script></body></html>`;
+</script>${MATHJAX_TAG}</body></html>`;
 }
-
 
 async function adminApi(req,env,url){
   if(!env.ADMIN_DASHBOARD_KEY||req.headers.get('X-Admin-Key')!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
