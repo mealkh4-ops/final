@@ -35,7 +35,7 @@ async function menu(env,cid,mid){let u=await user(env,cid);if(!authenticated(u))
 async function requireSub(env,cid,mid){let b=[[btn('💳 خرید اشتراک','m:payment')],[btn('🏠 منوی اصلی','m:home')]];if(mid)await edit(env,cid,mid,'🔒 این قابلیت به اشتراک فعال نیاز دارد.',b);else await inline(env,cid,'🔒 این قابلیت به اشتراک فعال نیاز دارد.',b)}
 async function paymentMenu(env,cid,mid){const u=await user(env,cid),days=Number(env.SUBSCRIPTION_DAYS||30);let text='💳 خرید اشتراک همیار\nمدت هر اشتراک: '+days+' روز\n\n',buttons=[];if(u?.user_type==='student'){text+='اشتراک پایه '+u.grade+': ۹۹٬۰۰۰ تومان\nبرای خرید پایه دیگر، از پروفایل اقدام کنید.';await state(env,cid,'purchase_select',{purchase_type:'grade',purchase_grade:u.grade});buttons.push([btn('خرید اشتراک پایه '+u.grade+' | ۹۹٬۰۰۰ تومان','p:buy')]);}else if(u?.user_type==='teacher'){text+='اشتراک معلم: ۳۶۹٬۰۰۰ تومان\nدسترسی به محتوای همه پایه‌ها.';await state(env,cid,'purchase_select',{purchase_type:'teacher',purchase_grade:''});buttons.push([btn('خرید اشتراک معلم','p:buy')]);}else{text+='اشتراک کاربر آزاد: ۹۹٬۰۰۰ تومان\nدسترسی به ابزارهای همیار.';await state(env,cid,'purchase_select',{purchase_type:'free',purchase_grade:''});buttons.push([btn('خرید اشتراک کاربر آزاد','p:buy')]);}buttons.push([btn('🏠 منوی اصلی','m:home')]);if(mid)await edit(env,cid,mid,text,buttons);else await inline(env,cid,text,buttons)}
 async function motivation(env,cid){const total=await env.DB.prepare('SELECT COUNT(*) AS n FROM motivations').first();const n=Number(total?.n||0);if(!n)return send(env,cid,'🌱 هر روز فرصتی تازه برای پیشرفت است.');const cursor=await env.DB.prepare('INSERT INTO motivation_cursor(id,position) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET position=motivation_cursor.position+1 RETURNING position').first();const position=Math.max(0,Number(cursor?.position||1)-1)%n;const row=await env.DB.prepare('SELECT text FROM motivations ORDER BY display_order,id LIMIT 1 OFFSET ?').bind(position).first();return send(env,cid,row?.text?'🌱 '+row.text:'🌱 هر روز فرصتی تازه برای پیشرفت است.')}
-async function showTools(env,cid,mid){let b=[[btn('🧩 ادغام PDF','t:merge')],[btn('✂️ تقطیع PDF','t:split')],[btn('🖼 عکس به PDF','t:img2pdf')],[btn('📄 PDF به عکس','t:pdf2img')],[btn('🌐 ترجمه متن','t:translate')],[btn('🏠 منوی اصلی','m:home')]];if(mid)await edit(env,cid,mid,'🛠 ابزارهای همیار را انتخاب کنید:',b);else await inline(env,cid,'🛠 ابزارهای همیار را انتخاب کنید:',b)}
+async function showTools(env,cid,mid){let b=[[btn('🧩 ادغام PDF','t:merge'),btn('✂️ تقطیع PDF','t:split')],[btn('🖼 عکس ← PDF','t:img2pdf'),btn('📄 PDF ← عکس','t:pdf2img')],[btn('🌐 ترجمه متن','t:translate')],[btn('🏠 منوی اصلی','m:home')]];const text='🛠 مرکز ابزارهای همیار\n\nعملیات موردنظر را انتخاب کنید. برای تقطیع، پس از ارسال PDF بازه صفحات را به‌صورت پیام متنی می‌فرستید.';if(mid)await edit(env,cid,mid,text,b);else await inline(env,cid,text,b)}
 async function sendContent(env,cid,rows){
   if(!rows.length)return send(env,cid,'برای این دسته هنوز فایلی ثبت نشده است.');
   let failed=0;
@@ -462,6 +462,16 @@ async function translateAndSend(env,cid,text){
 }
 async function runProcessor(env,cid,action,payload){
   if(!(await active(env,cid)))return requireSub(env,cid);
+  // Give the user an honest, operation-specific waiting estimate before expensive work starts.
+  const mb=Math.max(0,Number(payload.file_size||payload.total_size||0))/(1024*1024);
+  let estimate;
+  if(action==='pdf2img') estimate=mb>20?'حدود ۱ تا ۳ دقیقه':'حدود ۳۰ تا ۹۰ ثانیه';
+  else if(action==='merge') estimate=mb>20?'حدود ۳۰ تا ۹۰ ثانیه':'حدود ۱۵ تا ۴۵ ثانیه';
+  else if(action==='split') estimate=mb>20?'حدود ۲۰ تا ۶۰ ثانیه':'حدود ۱۰ تا ۳۰ ثانیه';
+  else estimate=mb>20?'حدود ۲۰ تا ۶۰ ثانیه':'حدود ۱۰ تا ۳۰ ثانیه';
+  const started=await send(env,cid,`⏳ فایل دریافت شد و پردازش شروع می‌شود.\nزمان انتظار تخمینی: ${estimate}\n\nلطفاً تا ارسال فایل نهایی، دوباره درخواست را ارسال نکنید.`);
+  const progressId=started?.result?.message_id;
+  const updateProgress=async message=>{if(progressId)await api(env,'editMessageText',{chat_id:cid,message_id:progressId,text:message});};
   try{
     const max=Number(env.MAX_UPLOAD_MB||40)*1024*1024;
     const load=async f=>{
@@ -488,12 +498,12 @@ async function runProcessor(env,cid,action,payload){
     }else if(action==='pdf2img'){
       if(!env.CONVERTAPI_SECRET)throw Error('برای تبدیل PDF به عکس، کلید ConvertAPI لازم است. مدیر باید CONVERTAPI_SECRET را ثبت کند.');
       const bytes=await load({file_id:payload.file_id});const form=new FormData();form.set('File',new Blob([bytes],{type:'application/pdf'}),'input.pdf');
-      const r=await fetch('https://v2.convertapi.com/convert/pdf/to/jpg?Secret='+encodeURIComponent(env.CONVERTAPI_SECRET),{method:'POST',body:form,signal:AbortSignal.timeout(60000)});const j=await r.json();if(!r.ok||!j.Files?.length)throw Error(j.Message||'تبدیل PDF به تصویر ناموفق بود');
+      const r=await fetch('https://v2.convertapi.com/convert/pdf/to/jpg?Secret='+encodeURIComponent(env.CONVERTAPI_SECRET),{method:'POST',body:form,signal:AbortSignal.timeout(120000)});const j=await r.json();if(!r.ok||!j.Files?.length)throw Error(j.Message||'تبدیل PDF به تصویر ناموفق بود');
       const zip=new JSZip();for(let i=0;i<j.Files.length;i++){const fr=await fetch(j.Files[i].Url,{signal:AbortSignal.timeout(30000)});if(!fr.ok)throw Error('دریافت تصویر تبدیل‌شده ناموفق بود');zip.file(j.Files[i].FileName||`page-${i+1}.jpg`,await fr.arrayBuffer())}
       output=await zip.generateAsync({type:'uint8array',compression:'DEFLATE'});filename='hamyar-pdf-images.zip';caption='🖼 تصاویر صفحات PDF در فایل ZIP';
     }else throw Error('عملیات ناشناخته است.');
-    await sendBinaryDocument(env,cid,output,filename,caption);await log(env,cid,'file_processed',action);await clearState(env,cid);
-  }catch(e){await log(env,cid,'processor_error',String(e),'error');await send(env,cid,'⚠️ پردازش فایل انجام نشد: '+String(e).slice(0,250));await clearState(env,cid)}
+    await sendBinaryDocument(env,cid,output,filename,caption);await updateProgress('✅ پردازش با موفقیت انجام شد و فایل خروجی ارسال شد.');await log(env,cid,'file_processed',action);await clearState(env,cid);
+  }catch(e){await log(env,cid,'processor_error',String(e),'error');await updateProgress('⚠️ پردازش فایل انجام نشد: '+String(e).slice(0,220)+'\n\nبرای تلاش دوباره، از منوی ابزارها شروع کنید.').catch(()=>{});await clearState(env,cid)}
 }
 async function handleMessage(env,m){let cid=m.chat?.id;if(!cid)return;let txt=(m.text||'').trim();log(env,cid,'message',txt.slice(0,300));let stP=getState(env,cid);let u=await user(env,cid);if(!u){await env.DB.prepare('INSERT INTO users(chat_id,first_name,username,created_at,last_seen) VALUES(?,?,?,?,?)').bind(String(cid),m.from?.first_name||'',m.from?.username||'',now(),now()).run();u=await user(env,cid)}else bg(env,env.DB.prepare('UPDATE users SET first_name=?,username=?,last_seen=? WHERE chat_id=?').bind(m.from?.first_name||u.first_name,m.from?.username||u.username,now(),String(cid)).run());if(u?.is_blocked)return send(env,cid,'⛔ دسترسی حساب شما محدود شده است.');if(txt.startsWith('/start')){let ref=txt.split('ref_')[1]?.trim();if(ref){let inviter=await env.DB.prepare('SELECT chat_id FROM users WHERE referral_code=? OR chat_id=? LIMIT 1').bind(ref,ref).first();const inviterId=String(inviter?.chat_id||'');if(inviterId&&inviterId!==String(cid)){await env.DB.prepare('INSERT OR IGNORE INTO referrals(inviter_id,invitee_id,created_at) VALUES(?,?,?)').bind(inviterId,String(cid),now()).run();await env.DB.prepare('UPDATE users SET referrer_id=? WHERE chat_id=? AND referrer_id IS NULL').bind(inviterId,String(cid)).run()}}return u?.role_selected&&authenticated(u)?menu(env,cid):start(env,cid)}if(txt==='/admin'&&await isAdmin(env,cid))return adminMenu(env,cid);if(txt==='🏠 منوی اصلی'||txt==='/menu'){await clearState(env,cid);return menu(env,cid);}let st=await stP,p=st.payload;if(!authenticated(u)&&!st.action)return start(env,cid);
 if(st.action==='withdraw_holder'&&txt){const holder=txt.trim().replace(/\s+/g,' ');if(holder.length<4||holder.length>100)return send(env,cid,'نام دارنده کارت باید بین ۴ تا ۱۰۰ نویسه باشد. دوباره ارسال کنید:');await state(env,cid,'withdraw_card',{...p,cardholder_name:holder});return send(env,cid,'حالا شماره کارت ۱۶ رقمی را ارسال کنید:')}
@@ -526,17 +536,17 @@ if(['merge','img2pdf'].includes(st.action)&&(m.photo?.length||m.document)){
   const file=isPhoto?m.photo.at(-1).file_id:m.document.file_id;
   const fileSize=isPhoto?Number(m.photo.at(-1).file_size||0):Number(m.document.file_size||0);
   if(fileSize>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');
-  p.files=p.files||[];p.files.push({file_id:file,type:isPhoto?'photo':'document'});await state(env,cid,st.action,p);
+  p.files=p.files||[];p.files.push({file_id:file,type:isPhoto?'photo':'document',file_size:fileSize});p.total_size=(Number(p.total_size)||0)+fileSize;await state(env,cid,st.action,p);
   return send(env,cid,`📥 فایل ${p.files.length} دریافت شد. پس از پایان، دکمه اتمام و پردازش را بزنید.`);
 }
 if(st.action==='split_wait'&&m.document){
   if((m.document.mime_type||'').toLowerCase()!=='application/pdf'&&!/\.pdf$/i.test(m.document.file_name||''))return send(env,cid,'برای تقطیع، فقط فایل PDF ارسال کنید.');
   if(Number(m.document.file_size||0)>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');
-  await state(env,cid,'split_range',{file_id:m.document.file_id});return send(env,cid,'بازه صفحات را به شکل «از-تا» ارسال کنید؛ مثال: 2-5')
-}if(st.action==='split_range'&&/^\s*\d+\s*[-–]\s*\d+\s*$/.test(txt)){let [a,b]=txt.split(/[-–]/).map(Number);return runProcessor(env,cid,'split',{file_id:p.file_id,start_page:a,end_page:b})}if(st.action==='pdf2img_wait'&&m.document){
+  await state(env,cid,'split_range',{file_id:m.document.file_id,file_size:Number(m.document.file_size||0)});return send(env,cid,'📄 فایل دریافت شد.\n\nشماره صفحات موردنظر را فقط به‌صورت پیام متنی ارسال کنید؛ مثال: 1-5\n\nبرای لغو، «🏠 منوی اصلی» را بفرستید.')
+}if(st.action==='split_range'&&txt){const normalized=txt.replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d));if(!/^\s*\d+\s*[-–]\s*\d+\s*$/.test(normalized))return send(env,cid,'⚠️ قالب صفحات معتبر نیست. لطفاً فقط بازه را به‌صورت متن و مانند 1-5 ارسال کنید.');let [a,b]=normalized.split(/[-–]/).map(Number);if(a<1||b<a)return send(env,cid,'⚠️ بازه صفحات نامعتبر است. نمونه صحیح: 1-5');return runProcessor(env,cid,'split',{file_id:p.file_id,file_size:p.file_size,start_page:a,end_page:b})}if(st.action==='pdf2img_wait'&&m.document){
   if((m.document.mime_type||'').toLowerCase()!=='application/pdf'&&!/\.pdf$/i.test(m.document.file_name||''))return send(env,cid,'برای تبدیل PDF به تصویر، فقط فایل PDF ارسال کنید.');
   if(Number(m.document.file_size||0)>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');
-  return runProcessor(env,cid,'pdf2img',{file_id:m.document.file_id});
+  return runProcessor(env,cid,'pdf2img',{file_id:m.document.file_id,file_size:Number(m.document.file_size||0)});
 }if(st.action==='translate_wait'&&txt){if(!(await active(env,cid)))return requireSub(env,cid);await clearState(env,cid);return translateAndSend(env,cid,txt)}if(txt)return send(env,cid,'برای استفاده از همیار، از دکمه‌های منو استفاده کنید.');if(m.document||m.photo)return send(env,cid,'ابتدا ابزار مربوط را از منو انتخاب کنید.')}
 async function stats(env){let q=async sql=>(await env.DB.prepare(sql).first())?.n||0;return {users:await q('SELECT COUNT(*) n FROM users'),new_today:await env.DB.prepare("SELECT COUNT(*) n FROM users WHERE date(created_at,'+3 hours','+30 minutes')=?").bind(faDate(new Date())).first().then(x=>x?.n||0),active_subscriptions:await q("SELECT COUNT(*) n FROM subscriptions WHERE is_active=1 AND julianday(expires_at)>julianday('now')"),inactive_subscriptions:await q("SELECT COUNT(*) n FROM users u LEFT JOIN subscriptions s USING(chat_id) WHERE s.chat_id IS NULL OR s.is_active=0 OR julianday(s.expires_at)<=julianday('now')"),pending_payments:await q("SELECT COUNT(*) n FROM payments WHERE status='pending'"),notes:await q('SELECT COUNT(*) n FROM notes'),activities:await q('SELECT COUNT(*) n FROM activity_log')}}
 
@@ -1201,3 +1211,4 @@ export default {
     ctx.waitUntil((async()=>{try{await drainPendingChats(env)}catch(e){await log(env,null,'queue_error',String(e),'error')}try{await poll(env)}catch(e){await log(env,null,'poll_error',String(e),'error')}try{await tick(env)}catch(e){await log(env,null,'tick_error',String(e),'error')}})());
   }
 };
+ 
