@@ -18,6 +18,29 @@ body{background:radial-gradient(ellipse at top right,#e7f1ff 0,transparent 42%),
 </div>
 <div class="toolbar"><input id="q" placeholder="جست‌وجو با شناسه، نام، کد پیگیری"><button onclick="loadData()">جست‌وجو / تازه‌سازی</button><button id="addMotivation" class="good hidden" onclick="addMotivation()">افزودن پیام انگیزشی</button><button onclick="exportCsv('users')">خروجی کاربران CSV</button><button onclick="exportCsv('activity')">خروجی فعالیت‌ها CSV</button><button onclick="exportCsv('payments')">خروجی پرداخت‌ها CSV</button></div>
 <div id="paymentSettingsPanel" class="card hidden" style="margin-bottom:14px"><h3>روش پرداخت اشتراک</h3><p class="muted">مدیر مشخص می‌کند کاربران فقط کدام روش را ببینند.</p><div class="toolbar"><label>روش پرداخت <select id="paymentMethod"><option value="bale">پرداخت بله</option><option value="card">کارت‌به‌کارت</option></select></label><label>شماره کارت <input id="paymentCard" inputmode="numeric" maxlength="19" placeholder="۱۶ رقم"></label><label>نام دارنده کارت <input id="paymentHolder" placeholder="نام و نام خانوادگی"></label><button class="good" onclick="savePaymentSettings()">ذخیره تنظیمات</button></div></div>
+
+<div id="notesUploadPanel" class="card hidden" style="margin-bottom:14px">
+  <h3 style="margin-top:0">📚 بارگذاری درسنامه</h3>
+  <p class="muted">فایل‌های PDF مستقیماً از پنل سایت ثبت می‌شوند و در ربات همیار قابل نمایش خواهند بود. هر فایل با پایه، درس و فصل انتخاب‌شده دسته‌بندی می‌شود.</p>
+  <div class="toolbar">
+    <label>پایه
+      <select id="lessonGrade"><option value="">انتخاب پایه</option><option>هفتم</option><option>هشتم</option><option>نهم</option></select>
+    </label>
+    <label>درس
+      <input id="lessonSubject" list="lessonSubjectOptions" placeholder="مثلاً ریاضی یا علوم" maxlength="100">
+      <datalist id="lessonSubjectOptions"><option value="ریاضی"><option value="علوم"><option value="فارسی"></datalist>
+    </label>
+    <label>فصل
+      <input id="lessonChapter" maxlength="120" placeholder="مثلاً فصل ۳">
+    </label>
+    <label style="min-width:220px">فایل‌های PDF
+      <input id="lessonFiles" type="file" accept=".pdf,application/pdf" multiple>
+    </label>
+    <button class="good" onclick="uploadLessonNotes()">بارگذاری درسنامه‌ها</button>
+  </div>
+  <div id="lessonUploadResult" class="muted" style="white-space:pre-line"></div>
+</div>
+
 <div id="questionsPanel" class="card hidden" style="margin-bottom:14px">
 <h3 style="margin-top:0">مدیریت بانک سؤالات</h3>
 <p class="muted">فایل Excel با پسوند XLSX یا فایل CSV را بارگذاری کنید. قبل از ثبت، تمام ردیف‌ها اعتبارسنجی می‌شوند؛ اگر حتی یک ردیف خطا داشته باشد، هیچ سؤالی ثبت نخواهد شد.</p>
@@ -26,6 +49,26 @@ body{background:radial-gradient(ellipse at top right,#e7f1ff 0,transparent 42%),
 </div>
 <div id="examPanel" class="card hidden" style="margin-bottom:14px"><h3 style="margin-top:0">ساخت آزمون آفلاین</h3><p class="muted">از بانک سؤال‌های ثبت‌شده آزمون بسازید. خروجی یک فایل HTML مستقل است؛ دانش‌آموز آن را دانلود و بدون اینترنت اجرا می‌کند. پاسخ‌ها پس از پایان آزمون نمایش داده می‌شوند.</p><div class="toolbar">
 <label>پایه <select id="examGrade"><option value="">انتخاب پایه</option></select></label><label>درس <select id="examSubject"><option value="">انتخاب درس</option></select></label><label>فصل <select id="examChapter"><option value="">همه فصل‌ها</option></select></label><label>بخش <select id="examSection"><option value="">همه بخش‌ها</option></select></label><label>دشواری <select id="examDifficulty"><option value="">همه سطوح</option><option>آسان</option><option>متوسط</option><option>سخت</option></select></label><label>تعداد سؤال <input id="examCount" type="number" min="1" max="20" value="10" style="width:100px;min-width:90px"></label><label>زمان (دقیقه) <input id="examDuration" type="number" min="1" max="300" value="30" style="width:100px;min-width:90px"></label></div><div class="toolbar"><button class="good" onclick="generateExam()">ساخت و دریافت فایل آزمون HTML</button><button class="secondary" onclick="refreshExamFilters()">تازه‌سازی فهرست‌ها</button></div><div id="examResult" class="muted"></div></div>
+
+<div id="motivationEditorPanel" class="card hidden" style="margin-bottom:14px">
+  <h3 style="margin-top:0">🌱 مدیریت محتوای انگیزشی</h3>
+  <p class="muted">پیام‌ها را با متن کامل و ترتیب نمایش مدیریت کنید. عدد کمتر یعنی نمایش زودتر در چرخه ربات.</p>
+  <input id="motivationId" type="hidden">
+  <div class="toolbar">
+    <label style="flex:1;min-width:260px">متن پیام
+      <textarea id="motivationText" rows="4" placeholder="متن پیام انگیزشی..." style="width:100%;min-width:260px"></textarea>
+    </label>
+    <label>ترتیب نمایش
+      <input id="motivationOrder" type="number" min="0" value="0" style="width:110px">
+    </label>
+  </div>
+  <div class="toolbar">
+    <button class="good" onclick="saveMotivation()">ذخیره پیام</button>
+    <button class="secondary" onclick="resetMotivationEditor()">پاک‌کردن فرم</button>
+  </div>
+  <div id="motivationEditorStatus" class="muted"></div>
+</div>
+
 <div class="panel" id="dataPanel"><table><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
 </section></div>
 <script>
@@ -41,13 +84,35 @@ async function previewReceipt(id){try{let r=await fetch('/admin/api/receipt?id='
 async function review(id,decision){if(!confirm(decision==='approve'?'پرداخت تأیید و اشتراک فعال شود؟':'پرداخت رد شود؟'))return;try{await api('payment-review',{method:'POST',body:JSON.stringify({id,decision})});await loadData();alert('بررسی پرداخت انجام شد.')}catch(e){alert(e.message)}}
 async function setContentOrder(id,old){let v=prompt('ترتیب نمایش این فایل را وارد کنید. عدد کمتر زودتر نمایش داده می‌شود:',old??0);if(v===null)return;let n=Number(v);if(!Number.isInteger(n)||n<0){alert('ترتیب باید عدد صحیح صفر یا بزرگ‌تر باشد.');return}try{await api('content-order',{method:'POST',body:JSON.stringify({scope:'file',id,display_order:n})});await loadData()}catch(e){alert(e.message)}}
 async function setGroupOrder(scope,index){let x=noteRows[index];if(!x)return;let v=prompt(scope==='subject'?'ترتیب نمایش این درس را وارد کنید:':'ترتیب نمایش این فصل را وارد کنید:',scope==='subject'?(x[8]??0):(x[9]??0));if(v===null)return;let n=Number(v);if(!Number.isInteger(n)||n<0){alert('ترتیب باید عدد صحیح صفر یا بزرگ‌تر باشد.');return}let body={scope,kind:x[2],grade:x[3],field:'',subject:x[4],chapter:x[5],display_order:n};try{await api('content-order',{method:'POST',body:JSON.stringify(body)});await loadData()}catch(e){alert(e.message)}}
-async function addMotivation(){let text=prompt('متن پیام انگیزشی را وارد کنید:');if(text===null)return;let order=prompt('ترتیب نمایش (عدد کمتر زودتر):','0');if(order===null)return;try{await api('motivations',{method:'POST',body:JSON.stringify({action:'create',text,display_order:Number(order)})});await loadData()}catch(e){alert(e.message)}}
-async function editMotivation(id){let x=motivationRows.find(v=>Number(v.id)===Number(id));if(!x)return;let text=prompt('ویرایش متن پیام:',x.text);if(text===null)return;let order=prompt('ترتیب نمایش:',x.display_order);if(order===null)return;try{await api('motivations',{method:'POST',body:JSON.stringify({action:'update',id,text,display_order:Number(order)})});await loadData()}catch(e){alert(e.message)}}
-async function deleteMotivation(id){if(!confirm('این پیام انگیزشی حذف شود؟'))return;try{await api('motivations',{method:'POST',body:JSON.stringify({action:'delete',id})});await loadData()}catch(e){alert(e.message)}}
+async function addMotivation(){resetMotivationEditor();document.getElementById('motivationText').focus();document.getElementById('motivationEditorStatus').textContent='پیام جدید را وارد کنید.';}
+async function editMotivation(id){let x=motivationRows.find(v=>Number(v.id)===Number(id));if(!x)return;document.getElementById('motivationId').value=x.id;document.getElementById('motivationText').value=x.text||'';document.getElementById('motivationOrder').value=Number(x.display_order||0);document.getElementById('motivationEditorStatus').textContent='در حال ویرایش پیام شماره '+x.id;document.getElementById('motivationText').focus();window.scrollTo({top:0,behavior:'smooth'});}
+async function deleteMotivation(id){if(!confirm('این پیام انگیزشی حذف شود؟'))return;try{await api('motivations',{method:'POST',body:JSON.stringify({action:'delete',id})});resetMotivationEditor();await loadData()}catch(e){alert(e.message)}}
+function resetMotivationEditor(){document.getElementById('motivationId').value='';document.getElementById('motivationText').value='';document.getElementById('motivationOrder').value='0';document.getElementById('motivationEditorStatus').textContent='فرم برای ثبت پیام جدید آماده است.';}
+async function saveMotivation(){
+ const id=document.getElementById('motivationId').value,text=document.getElementById('motivationText').value.trim(),order=Number(document.getElementById('motivationOrder').value);
+ if(!text){alert('متن پیام را وارد کنید.');return;}if(!Number.isInteger(order)||order<0){alert('ترتیب نمایش باید عدد صحیح صفر یا بزرگ‌تر باشد.');return;}
+ try{await api('motivations',{method:'POST',body:JSON.stringify({action:id?'update':'create',...(id?{id:Number(id)}:{}),text,display_order:order})});resetMotivationEditor();document.getElementById('motivationEditorStatus').textContent='پیام با موفقیت ذخیره شد.';await loadData();}catch(e){alert(e.message)}
+}
+const lessonSubjects={هفتم:['ریاضی','علوم','فارسی'],هشتم:['ریاضی','علوم','فارسی'],نهم:['ریاضی','علوم','فارسی']};
+document.getElementById('lessonGrade').addEventListener('change',function(){document.getElementById('lessonSubject').value='';});
+async function uploadLessonNotes(){
+ const grade=document.getElementById('lessonGrade').value,subject=document.getElementById('lessonSubject').value,chapter=document.getElementById('lessonChapter').value.trim(),files=[...(document.getElementById('lessonFiles').files||[])],out=document.getElementById('lessonUploadResult');
+ if(!grade||!subject||!chapter||!files.length){alert('پایه، درس، فصل و حداقل یک فایل PDF را انتخاب کنید.');return;}
+ if(files.some(f=>!/\.pdf$/i.test(f.name)||f.size>20*1024*1024)){alert('همه فایل‌ها باید PDF و حداکثر ۲۰ مگابایت باشند.');return;}
+ out.className='muted';out.textContent='آماده‌سازی بارگذاری '+files.length+' فایل...';let ok=0,errors=[];
+ for(let i=0;i<files.length;i++){
+   const fd=new FormData();fd.append('file',files[i]);fd.append('grade',grade);fd.append('subject',subject);fd.append('chapter',chapter);
+   out.textContent=`در حال بارگذاری ${i+1} از ${files.length}: ${files[i].name}`;
+   try{const r=await fetch('/admin/api/notes-upload',{method:'POST',headers:{'X-Admin-Key':token},body:fd});const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||'بارگذاری ناموفق');ok++;}
+   catch(e){errors.push(files[i].name+': '+e.message);}
+ }
+ out.className=errors.length?'err':'good';out.textContent=`ثبت موفق: ${ok} از ${files.length} فایل`+(errors.length?'\n'+errors.join('\n'):'');
+ if(ok){document.getElementById('lessonFiles').value='';await loadData();}
+}
 async function uploadQuestions(){
  const input=document.getElementById('questionFile'),result=document.getElementById('questionResult'),file=input.files?.[0];
  if(!file){alert('ابتدا فایل Excel یا CSV را انتخاب کنید.');return;}
- if(file.size>5*1024*1024){alert('حجم فایل نباید بیشتر از ۵ مگابایت باشد.');return;}
+ if(file.size>20*1024*1024){alert('حجم فایل نباید بیشتر از ۲۰ مگابایت باشد.');return;}
  const form=new FormData();form.append('file',file);
  result.textContent='در حال بررسی و ثبت فایل...';
  try{const r=await fetch('/admin/api/questions-import',{method:'POST',headers:{'X-Admin-Key':token},body:form});const j=await r.json().catch(()=>({}));
@@ -79,7 +144,7 @@ async function loadData(){let msg=document.getElementById('msg');try{
  let s=await api('stats');document.getElementById('app').classList.remove('hidden');msg.textContent='آخرین بروزرسانی: '+new Date().toLocaleString('fa-IR');
  document.getElementById('stats').innerHTML=Object.entries({'کل کاربران':s.users,'کاربران جدید امروز':s.new_today,'اشتراک فعال':s.active_subscriptions,'اشتراک منقضی/غیرفعال':s.inactive_subscriptions,'پرداخت در انتظار':s.pending_payments,'فایل‌های آموزشی':s.notes,'رویدادهای ثبت‌شده':s.activities}).map(([k,v])=>`<div class="card"><div class="muted">${k}</div><div class="num">${Number(v||0).toLocaleString('fa-IR')}</div></div>`).join('');
  let q=encodeURIComponent(document.getElementById('q').value),data;
- document.getElementById('paymentSettingsPanel').classList.toggle('hidden',current!=='settings');document.getElementById('questionsPanel').classList.toggle('hidden',current!=='questions');document.getElementById('examPanel').classList.toggle('hidden',current!=='exam');document.getElementById('dataPanel').classList.toggle('hidden',current==='questions'||current==='exam'||current==='settings');
+ document.getElementById('paymentSettingsPanel').classList.toggle('hidden',current!=='settings');document.getElementById('questionsPanel').classList.toggle('hidden',current!=='questions');document.getElementById('notesUploadPanel').classList.toggle('hidden',current!=='notes');document.getElementById('motivationEditorPanel').classList.toggle('hidden',current!=='motivations');document.getElementById('examPanel').classList.toggle('hidden',current!=='exam');document.getElementById('dataPanel').classList.toggle('hidden',current==='questions'||current==='exam'||current==='settings');
  if(current==='settings'){document.getElementById('addMotivation').classList.add('hidden');await loadPaymentSettings();return;}if(current==='questions'){document.getElementById('addMotivation').classList.add('hidden');await loadQuestions();return;}if(current==='exam'){document.getElementById('addMotivation').classList.add('hidden');await refreshExamFilters();return;}
  if(current==='motivations'){data=await api('motivations');motivationRows=data.items||[];data.items=motivationRows.map(x=>[x.id,x.text,x.display_order,x.created_at]);document.getElementById('addMotivation').classList.remove('hidden')}
  else{data=await api(current==='withdrawals'?'withdrawals':current+'?q='+q);document.getElementById('addMotivation').classList.add('hidden');if(current==='notes')noteRows=data.items||[];if(current==='withdrawals')data.items=(data.items||[]).map(x=>[x.id,x.chat_id,x.first_name||'',x.amount,x.cardholder_name,x.full_card_number,x.status,x.created_at,x.receipt_sent_at||'—'])}
