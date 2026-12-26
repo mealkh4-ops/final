@@ -306,7 +306,13 @@ async function handleExamCallback(env,cid,mid,data){
   if(stage==='chapter_end'){p.chapter_end=selected.value;const sections=await examSections(env,p,p.chapter_end);if(!sections.length)return send(env,cid,`برای فصل «${p.chapter_end}» هیچ زیرمجموعه‌ای در بانک سؤال ثبت نشده است. فایل اکسل را بررسی کنید یا فصل دیگری انتخاب کنید.`);const startSame=p.chapter_end===p.chapter_start;if(startSame){const startSections=await examSections(env,p,p.chapter_start);const si=startSections.indexOf(p.section_start);const choices=sections.slice(Math.max(0,si));return examShow(env,cid,mid,`۴) زیرمجموعه پایانی فصل ${p.chapter_end} را انتخاب کنید:`,'section_end',choices.map(value=>({value,label:value||'بدون زیرمجموعه'})),p);}return examShow(env,cid,mid,`۴) زیرمجموعه پایانی فصل ${p.chapter_end} را انتخاب کنید:`,'section_end',sections.map(value=>({value,label:value||'بدون زیرمجموعه'})),p);}
   if(stage==='section_end'){
     p.section_end=selected.value;try{p.range_pairs=await examRangePairs(env,p);}catch(e){return send(env,cid,e.message||'محدوده معتبر نیست.');}p.chapter_range=[...new Set(p.range_pairs.map(x=>x.chapter))];
-    const levels=[{value:'',label:'همه سطح‌ها'},{value:'آسان',label:'آسان'},{value:'متوسط',label:'متوسط'},{value:'سخت',label:'سخت'}];
+    const scopedRows=await env.DB.prepare('SELECT id,chapter,section,difficulty,question,option1,option2,option3,option4 FROM quiz_questions WHERE grade=? AND subject=?').bind(p.grade,p.subject).all();
+    let scoped=scopedRows.results||[];
+    if(Array.isArray(p.range_pairs)&&p.range_pairs.length){const pairSet=new Set(p.range_pairs.map(x=>examKey(x.chapter)+'\u0001'+examKey(x.section)));scoped=scoped.filter(x=>pairSet.has(examKey(x.chapter)+'\u0001'+examKey(x.section)));}
+    else if(Array.isArray(p.chapter_range)&&p.chapter_range.length){const chapterSet=new Set(p.chapter_range.map(examKey));scoped=scoped.filter(x=>chapterSet.has(examKey(x.chapter)));}
+    const perLevel={};for(const level of ['آسان','متوسط','سخت'])perLevel[level]=uniqueQuestions(scoped.filter(x=>x.difficulty===level)).length;
+    const allCount=uniqueQuestions(scoped).length;
+    const levels=[{value:'',label:`همه سطح‌ها · ${allCount} سؤال`},...['آسان','متوسط','سخت'].filter(level=>perLevel[level]>0).map(level=>({value:level,label:`${level} · ${perLevel[level]} سؤال`}))];
     return examShow(env,cid,mid,'سطح دشواری آزمون را انتخاب کنید:','difficulty',levels,p);
   }
   if(stage==='difficulty'){
@@ -557,7 +563,7 @@ async function importQuestionFile(req,env){
   let form;try{form=await req.formData()}catch{return json({error:'فرم بارگذاری فایل قابل خواندن نیست.'},400)}
   const file=form.get('file');if(!file||typeof file.arrayBuffer!=='function')return json({error:'فایل Excel یا CSV انتخاب نشده است.'},400);
   const name=String(file.name||'').toLowerCase();if(!/\.(xlsx|xls|csv)$/.test(name))return json({error:'فقط فایل‌های XLSX، XLS یا CSV پذیرفته می‌شوند.'},400);
-  if(file.size>5*1024*1024)return json({error:'حجم فایل نباید بیشتر از ۵ مگابایت باشد.'},413);
+  if(file.size>20*1024*1024)return json({error:'حجم فایل نباید بیشتر از ۲۰ مگابایت باشد.'},413);
   let workbook;try{workbook=XLSX.read(await file.arrayBuffer(),{type:'array',cellDates:false});}catch(e){return json({error:'ساختار فایل قابل خواندن نیست: '+String(e.message||e).slice(0,160)},400)}
   const first=workbook.SheetNames?.[0],sheet=first&&workbook.Sheets[first];if(!sheet)return json({error:'برگه‌ای در فایل پیدا نشد.'},400);
   const rows=XLSX.utils.sheet_to_json(sheet,{header:1,defval:'',raw:false,blankrows:false});if(rows.length<2)return json({error:'فایل فقط سرستون دارد و هیچ سؤالی در آن نیست.'},400);
@@ -574,7 +580,7 @@ async function importQuestionFile(req,env){
     if(!d)bad.push('سطح دشواری (آسان/متوسط/سخت)');if(!Number.isInteger(correct)||correct<1||correct>4)bad.push('گزینه صحیح باید عدد ۱ تا ۴ باشد');
     if(item.grade.length>30||item.subject.length>100||item.chapter.length>120||item.section.length>120||item.question.length>10000||item.explanation.length>10000||[item.option1,item.option2,item.option3,item.option4].some(x=>x.length>3000))bad.push('طول یکی از فیلدها بیش از حد مجاز است');
     if(bad.length){errors.push({row:i+1,errors:[...new Set(bad)]});continue;}out.push(item);
-    if(out.length>5000)return json({error:'حداکثر ۵۰۰۰ سؤال در هر بار بارگذاری مجاز است.'},413);
+    if(out.length>50000)return json({error:'حداکثر ۵۰٬۰۰۰ سؤال در هر بار بارگذاری مجاز است.'},413);
   }
   if(errors.length)return json({error:`فایل ${errors.length} ردیف نامعتبر دارد؛ هیچ سؤالی ثبت نشد.`,invalid_rows:errors.slice(0,40),invalid_count:errors.length},422);
   if(!out.length)return json({error:'هیچ ردیف سؤال معتبری در فایل پیدا نشد.'},400);
@@ -856,10 +862,37 @@ document.querySelectorAll('.math-source').forEach(function(el){rich(el,el.getAtt
 </script>${MATHJAX_TAG}</body></html>`;
 }
 
+
+async function uploadLessonNote(req,env){
+  let form;try{form=await req.formData()}catch{return json({error:'اطلاعات فرم قابل خواندن نیست.'},400)}
+  const file=form.get('file'),grade=String(form.get('grade')||'').trim(),subject=String(form.get('subject')||'').trim(),chapter=String(form.get('chapter')||'').trim();
+  if(!file||typeof file.arrayBuffer!=='function')return json({error:'یک یا چند فایل PDF انتخاب کنید.'},400);
+  if(!GRADES.includes(grade))return json({error:'پایه باید هفتم، هشتم یا نهم باشد.'},400);
+  if(!subject||subject.length>100||!chapter||chapter.length>120)return json({error:'درس و فصل را کامل و معتبر وارد کنید.'},400);
+  if(!/\.pdf$/i.test(String(file.name||''))&&file.type!=='application/pdf')return json({error:'فقط فایل PDF پذیرفته می‌شود.'},400);
+  if(file.size<1||file.size>20*1024*1024)return json({error:'حجم هر فایل باید حداکثر ۲۰ مگابایت باشد.'},413);
+  if(!env.BOT_TOKEN||!env.ADMIN_ID)return json({error:'برای آپلود سایت، متغیرهای BOT_TOKEN و ADMIN_ID باید در Worker تنظیم باشند.'},500);
+  const bytes=new Uint8Array(await file.arrayBuffer()),title=String(file.name||'درسنامه.pdf').replace(/\.pdf$/i,'').slice(0,180)||'درسنامه';
+  try{
+    const formData=new FormData();formData.set('chat_id',String(env.ADMIN_ID));formData.set('caption',`📚 درسنامه جدید سایت\nپایه: ${grade}\nدرس: ${subject}\nفصل: ${chapter}`);
+    formData.set('document',new Blob([bytes],{type:'application/pdf'}),String(file.name||'lesson.pdf'));
+    const response=await fetch(`https://api.splus.ir/bot${env.BOT_TOKEN}/sendDocument`,{method:'POST',body:formData,signal:AbortSignal.timeout(45000)});
+    const result=await response.json().catch(()=>({ok:false,description:'پاسخ نامعتبر از سرویس سروش'}));
+    if(!response.ok||!result.ok)throw Error(result.description||`ارسال فایل ناموفق بود (${response.status})`);
+    const fileId=result.result?.document?.file_id;
+    if(!fileId)throw Error('فایل ارسال شد اما شناسه فایل از سروش دریافت نشد.');
+    const saved=await env.DB.prepare("INSERT INTO notes(title,kind,grade,field,file_id,file_type,uploaded_by,created_at,subject,chapter) VALUES(?,'note',?,'',?,'document',?,?,?,?)")
+      .bind(title,grade,String(fileId),String(env.ADMIN_ID),now(),subject,chapter).run();
+    await log(env,null,'lesson_uploaded_from_site',`note_id=${saved.meta?.last_row_id||''}; grade=${grade}; subject=${subject}; chapter=${chapter}`);
+    return json({ok:true,title,grade,subject,chapter,id:saved.meta?.last_row_id||null});
+  }catch(e){return json({error:'آپلود درسنامه کامل نشد: '+String(e.message||e).slice(0,200)},502)}
+}
+
 async function adminApi(req,env,url){
   if(!env.ADMIN_DASHBOARD_KEY||req.headers.get('X-Admin-Key')!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
   const path=url.pathname.split('/').pop(),q='%'+(url.searchParams.get('q')||'').slice(0,80)+'%';
   if(path==='question-bank-template'&&req.method==='GET')return new Response(null,{status:302,headers:{location:'/question-bank-template.xlsx'}});
+  if(path==='notes-upload'&&req.method==='POST')return uploadLessonNote(req,env);
   if(path==='questions-import'&&req.method==='POST')return importQuestionFile(req,env);
   if(path==='questions'&&req.method==='GET'){
     const r=await env.DB.prepare("SELECT id,grade,subject,chapter,section,difficulty,question,correct_option,created_at FROM quiz_questions WHERE grade LIKE ? OR subject LIKE ? OR chapter LIKE ? OR section LIKE ? OR question LIKE ? ORDER BY id DESC LIMIT 200").bind(q,q,q,q,q).all();
