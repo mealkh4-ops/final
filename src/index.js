@@ -35,7 +35,18 @@ async function menu(env,cid,mid){let u=await user(env,cid);if(!authenticated(u))
 async function requireSub(env,cid,mid){let b=[[btn('💳 خرید اشتراک','m:payment')],[btn('🏠 منوی اصلی','m:home')]];if(mid)await edit(env,cid,mid,'🔒 این قابلیت به اشتراک فعال نیاز دارد.',b);else await inline(env,cid,'🔒 این قابلیت به اشتراک فعال نیاز دارد.',b)}
 async function paymentMenu(env,cid,mid){const u=await user(env,cid),days=Number(env.SUBSCRIPTION_DAYS||30);let text='💳 خرید اشتراک همیار\nمدت هر اشتراک: '+days+' روز\n\n',buttons=[];if(u?.user_type==='student'){text+='اشتراک پایه '+u.grade+': ۹۹٬۰۰۰ تومان\nبرای خرید پایه دیگر، از پروفایل اقدام کنید.';await state(env,cid,'purchase_select',{purchase_type:'grade',purchase_grade:u.grade});buttons.push([btn('خرید اشتراک پایه '+u.grade+' | ۹۹٬۰۰۰ تومان','p:buy')]);}else if(u?.user_type==='teacher'){text+='اشتراک معلم: ۳۶۹٬۰۰۰ تومان\nدسترسی به محتوای همه پایه‌ها.';await state(env,cid,'purchase_select',{purchase_type:'teacher',purchase_grade:''});buttons.push([btn('خرید اشتراک معلم','p:buy')]);}else{text+='اشتراک کاربر آزاد: ۹۹٬۰۰۰ تومان\nدسترسی به ابزارهای همیار.';await state(env,cid,'purchase_select',{purchase_type:'free',purchase_grade:''});buttons.push([btn('خرید اشتراک کاربر آزاد','p:buy')]);}buttons.push([btn('🏠 منوی اصلی','m:home')]);if(mid)await edit(env,cid,mid,text,buttons);else await inline(env,cid,text,buttons)}
 async function motivation(env,cid){const total=await env.DB.prepare('SELECT COUNT(*) AS n FROM motivations').first();const n=Number(total?.n||0);if(!n)return send(env,cid,'🌱 هر روز فرصتی تازه برای پیشرفت است.');const cursor=await env.DB.prepare('INSERT INTO motivation_cursor(id,position) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET position=motivation_cursor.position+1 RETURNING position').first();const position=Math.max(0,Number(cursor?.position||1)-1)%n;const row=await env.DB.prepare('SELECT text FROM motivations ORDER BY display_order,id LIMIT 1 OFFSET ?').bind(position).first();return send(env,cid,row?.text?'🌱 '+row.text:'🌱 هر روز فرصتی تازه برای پیشرفت است.')}
-async function showTools(env,cid,mid){let b=[[btn('🧩 ادغام PDF','t:merge'),btn('✂️ تقطیع PDF','t:split')],[btn('🖼 عکس ← PDF','t:img2pdf'),btn('📄 PDF ← عکس','t:pdf2img')],[btn('🌐 ترجمه متن','t:translate')],[btn('🏠 منوی اصلی','m:home')]];const text='🛠 مرکز ابزارهای همیار\n\nعملیات موردنظر را انتخاب کنید. برای تقطیع، پس از ارسال PDF بازه صفحات را به‌صورت پیام متنی می‌فرستید.';if(mid)await edit(env,cid,mid,text,b);else await inline(env,cid,text,b)}
+async function showTools(env,cid,mid){
+  const b=[
+    [btn('🧩 ادغام چند PDF','t:merge')],
+    [btn('✂️ تقطیع PDF با تعیین صفحات متنی','t:split')],
+    [btn('🖼 تبدیل عکس به PDF','t:img2pdf')],
+    [btn('📄 تبدیل PDF به عکس','t:pdf2img')],
+    [btn('🌐 ترجمه متن','t:translate')],
+    [btn('🏠 منوی اصلی','m:home')]
+  ];
+  const text='🛠 ابزارهای همیار\n\nیکی از ابزارها را انتخاب کنید.\n\n✂️ در تقطیع، شماره صفحه‌ها را خودتان به‌صورت پیام متنی می‌فرستید؛ برای نمونه: 1-5 یا 1-3,7,9-11.\n⏳ پیش از پردازش فایل، زمان انتظار تقریبی اعلام می‌شود.';
+  if(mid)await edit(env,cid,mid,text,b);else await inline(env,cid,text,b)
+}
 async function sendContent(env,cid,rows){
   if(!rows.length)return send(env,cid,'برای این دسته هنوز فایلی ثبت نشده است.');
   let failed=0;
@@ -351,7 +362,34 @@ if(data==='m:exam'||data==='m:exam:print'||data==='m:exam:html'){if(!['student',
 if(data==='p:receipt'){await state(env,cid,'receipt_wait');return send(env,cid,'ارسال فیش دستی غیرفعال است؛ لطفاً از پرداخت کیف پول بله استفاده کنید.')}if(data==='m:profile'){let exp=await env.DB.prepare('SELECT expires_at,updated_at FROM subscriptions WHERE chat_id=?').bind(String(cid)).first();const isActive=await active(env,cid);const expiry=exp?.expires_at?faDateTime(exp.expires_at):'—';const started=exp?.updated_at?faDateTime(exp.updated_at):'—';let text=`👤 پروفایل\nنام: ${u.first_name||'—'}\nنقش: ${u.user_type==='student'?'دانش‌آموز':u.user_type==='teacher'?'معلم':'کاربر آزاد'}\nپایه اصلی: ${u.grade||'—'}\nوضعیت اشتراک: ${isActive?'فعال':'غیرفعال'}\nتاریخ شروع/تمدید: ${started}\nتاریخ پایان: ${expiry}`;let buttons=[];if(u.user_type==='student'){const gs=await env.DB.prepare('SELECT grade,expires_at FROM grade_subscriptions WHERE chat_id=? AND is_active=1 ORDER BY grade').bind(String(cid)).all();const activeGrades=[];for(const g of GRADES)if(await gradeActive(env,cid,g))activeGrades.push(g);text+='\nپایه‌های دارای اشتراک فعال: '+(activeGrades.join('، ')||'هیچ‌کدام');if(!activeGrades.includes(u.grade))buttons.push([btn('خرید/تمدید پایه اصلی '+u.grade+' | ۹۹٬۰۰۰ تومان','profile:buyprimary')]);const unownedGrades=GRADES.filter(x=>x!==u.grade&&!activeGrades.includes(x));for(const g of unownedGrades)buttons.push([btn('خرید پایه '+g+' | ۶۹٬۰۰۰ تومان','profile:buygrade:'+g)]);if(unownedGrades.length>1)buttons.push([btn('🛒 خرید هر دو پایه دیگر | '+(unownedGrades.length*69000).toLocaleString('fa-IR')+' تومان','profile:buyall')]);}buttons.push([btn('🏠 منوی اصلی','m:home')]);return edit(env,cid,mid,text,buttons)}if(data.startsWith('profile:buygrade:')){if(u.user_type!=='student')return;const grade=data.slice('profile:buygrade:'.length);if(!GRADES.includes(grade)||grade===u.grade)return send(env,cid,'پایه انتخابی معتبر نیست.');await state(env,cid,'purchase_select',{purchase_type:'grade',purchase_grade:grade});return inline(env,cid,`خرید دسترسی پایه ${grade}\nمبلغ: ۶۹٬۰۰۰ تومان`,[[btn('ادامه و پرداخت','p:buy')],[btn('بازگشت به پروفایل','m:profile')]])}if(data==='profile:buyprimary'){if(u.user_type!=='student')return;await state(env,cid,'purchase_select',{purchase_type:'grade',purchase_grade:u.grade});return inline(env,cid,`خرید/تمدید پایه اصلی ${u.grade}\nمبلغ: ۹۹٬۰۰۰ تومان`,[[btn('ادامه و پرداخت','p:buy')],[btn('بازگشت به پروفایل','m:profile')]])}if(data==='profile:buyall'){if(u.user_type!=='student')return;const activeGrades=[];for(const g of GRADES)if(await gradeActive(env,cid,g))activeGrades.push(g);const grades=GRADES.filter(g=>g!==u.grade&&!activeGrades.includes(g));if(grades.length<2)return send(env,cid,'برای خرید هم‌زمان، دست‌کم دو پایه دیگر باید فاقد اشتراک فعال باشند.');await state(env,cid,'purchase_select',{purchase_type:'grade_bundle',purchase_grade:grades.join('|')});return inline(env,cid,`خرید هم‌زمان پایه‌های ${grades.join(' و ')}\nمبلغ: ${(grades.length*69000).toLocaleString('fa-IR')} تومان`,[[btn('ادامه و پرداخت','p:buy')],[btn('بازگشت به پروفایل','m:profile')]])}if(data==='m:motivation'){if(u?.user_type==='free')return send(env,cid,'حساب کاربر آزاد فقط به ابزارها دسترسی دارد.');return motivation(env,cid);}if(data==='m:tools'){if(!(await active(env,cid)))return requireSub(env,cid,mid);return showTools(env,cid,mid)}if(data==='m:lessons')return contentMenu(env,cid,mid,'note');if(data==='m:samples')return send(env,cid,'بخش نمونه‌سؤال فعلاً غیرفعال است.');if(data==='m:invite')return revenuePanel(env,cid,mid);if(data==='rev:accept'){await env.DB.prepare('UPDATE users SET revenue_terms_accepted_at=COALESCE(revenue_terms_accepted_at,?) WHERE chat_id=?').bind(now(),String(cid)).run();return revenuePanel(env,cid,mid)}if(data==='rev:decline')return edit(env,cid,mid,'شرایط درآمدزایی پذیرفته نشد. هر زمان خواستید می‌توانید دوباره وارد این بخش شوید.',[[btn('↩️ بازگشت به درآمدزایی','m:invite')],[btn('🏠 منوی اصلی','m:home')]]);if(data==='m:withdraw'){const revUser=await user(env,cid);if(!revUser?.revenue_terms_accepted_at)return revenuePanel(env,cid,mid);if(!(await active(env,cid)))return revenuePanel(env,cid,mid);const bal=await env.DB.prepare('SELECT COALESCE(referral_credit,0) credit FROM users WHERE chat_id=?').bind(String(cid)).first();const amount=Number(bal?.credit||0);if(amount<Number(env.MIN_WITHDRAW||100000))return send(env,cid,`حداقل مبلغ درخواست تسویه ۱۰۰٬۰۰۰ تومان است.\nاعتبار فعلی شما: ${amount.toLocaleString('fa-IR')} تومان`);await state(env,cid,'withdraw_holder',{amount});return send(env,cid,`مبلغ قابل تسویه: ${amount.toLocaleString('fa-IR')} تومان\nابتدا نام و نام خانوادگی دارنده کارت را ارسال کنید. برای افراد زیر ۱۸ سال، اطلاعات کارت ولی قانونی با اجازه ایشان وارد شود:`)}
 
 if(data.startsWith('student:grade:')){if(u?.user_type!=='student')return;const grade=data.slice('student:grade:'.length),st=await getState(env,cid);if(st.action!=='student_content_grade'||!st.payload.grades?.includes(grade))return send(env,cid,'انتخاب پایه معتبر نیست.');return showStudentSubjects(env,cid,mid,st.payload.kind,grade)}if(data.startsWith('teacher:grade:')){if(u?.user_type!=='teacher')return;const grade=data.slice('teacher:grade:'.length);if(!GRADES.includes(grade))return;const st=await getState(env,cid);if(st.action!=='teacher_content_grade')return;const kind=st.payload.kind;const rows=await env.DB.prepare('SELECT subject,MIN(subject_order) AS ord FROM notes WHERE kind=? AND grade=? GROUP BY subject ORDER BY ord,subject').bind(kind,grade).all();if(!rows.results.length)return send(env,cid,'برای این پایه هنوز محتوایی ثبت نشده است.');await state(env,cid,'nav_subject',{kind,grade,subjects:rows.results.map(x=>x.subject)});return edit(env,cid,mid,'درس موردنظر را انتخاب کنید:',rows.results.map((x,i)=>[btn(x.subject,`c:s:${kind}:${i}`)]))}if(data.startsWith('c:s:')){let [, ,kind,index]=data.split(':'),st=await getState(env,cid),subject=st.payload.subjects?.[Number(index)],grade=st.payload.grade||u.grade;if(!subject)return send(env,cid,'فهرست منقضی شده است؛ دوباره انتخاب کنید.');if(u.user_type==='student'&&!(await gradeActive(env,cid,grade)))return requireSub(env,cid,mid);if(u.user_type==='teacher'&&!(await active(env,cid)))return requireSub(env,cid,mid);let chapters=await env.DB.prepare('SELECT chapter,MIN(chapter_order) AS ord FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=? GROUP BY chapter ORDER BY ord,chapter').bind(kind,grade,u.field||'',subject).all();if(!chapters.results.length){let files=await env.DB.prepare('SELECT * FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=? ORDER BY display_order,id').bind(kind,grade,u.field||'',subject).all();await clearState(env,cid);return sendContent(env,cid,files.results)}const hasCustomOrder=chapters.results.some(x=>Number(x.ord||0)!==0);const ordered=hasCustomOrder?chapters.results.map(x=>x.chapter):sortChapters(chapters.results.map(x=>x.chapter));await state(env,cid,'nav_chapter',{kind,grade,subject,chapters:ordered});return edit(env,cid,mid,'فصل موردنظر را انتخاب کنید:',ordered.map((chapter,i)=>[btn('📖 '+chapter,`c:c:${i}`)]))}if(data.startsWith('c:c:')){let st=await getState(env,cid),chapter=st.payload.chapters?.[Number(data.split(':')[2])];if(!chapter)return send(env,cid,'فهرست منقضی شده است.');let grade=st.payload.grade||u.grade;if(u.user_type==='student'&&!(await gradeActive(env,cid,grade)))return requireSub(env,cid,mid);if(u.user_type==='teacher'&&!(await active(env,cid)))return requireSub(env,cid,mid);let files=await env.DB.prepare('SELECT * FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') AND subject=? AND chapter=? ORDER BY display_order,id').bind(st.payload.kind,grade,u.field||'',st.payload.subject,chapter).all();await clearState(env,cid);return sendContent(env,cid,files.results)}
-if(data.startsWith('t:')){if(!(await active(env,cid)))return requireSub(env,cid,mid);let a=data.slice(2);if(a==='done'){let st=await getState(env,cid);if(!['merge','img2pdf'].includes(st.action)||!st.payload.files?.length)return send(env,cid,'فایلی دریافت نشده است.');await state(env,cid,'processing',st.payload);return runProcessor(env,cid,st.action,st.payload)}if(['merge','img2pdf'].includes(a)){await state(env,cid,a,{files:[]});return inline(env,cid,'فایل‌ها را ارسال کنید؛ پس از پایان، دکمه پردازش را بزنید.',[[btn('✅ اتمام و پردازش','t:done')],[btn('❌ لغو','m:home')]])}if(a==='split'){await state(env,cid,'split_wait');return send(env,cid,'فایل PDF را ارسال کنید.')}if(a==='pdf2img'){await state(env,cid,'pdf2img_wait');return send(env,cid,`فایل PDF را ارسال کنید؛ سقف ${env.MAX_PDF_PAGES||300} صفحه.`)}if(a==='translate'){await state(env,cid,'translate_wait');return send(env,cid,'متن موردنظر برای ترجمه را ارسال کنید.')}}
+if(data.startsWith('t:')){
+  if(!(await active(env,cid)))return requireSub(env,cid,mid);
+  let a=data.slice(2),st=await getState(env,cid);
+  if(st.action==='processing')return edit(env,cid,mid,'⏳ درخواست قبلی شما هنوز در حال پردازش است. لطفاً تا دریافت نتیجه صبر کنید.',[[btn('🏠 منوی اصلی','m:home')]]);
+  if(a==='done'){
+    if(!['merge','img2pdf'].includes(st.action)||!st.payload.files?.length)return edit(env,cid,mid,'هنوز فایلی دریافت نشده است.',[[btn('↩️ بازگشت به ابزارها','t:back')],[btn('🏠 منوی اصلی','m:home')]]);
+    await state(env,cid,'processing',st.payload);return runProcessor(env,cid,st.action,st.payload)
+  }
+  if(a==='back'){await clearState(env,cid);return showTools(env,cid,mid)}
+  if(['merge','img2pdf'].includes(a)){
+    await state(env,cid,a,{files:[]});
+    const label=a==='merge'?'PDF':'تصویر JPG یا PNG';
+    const title=a==='merge'?'🧩 ادغام PDF':'🖼 تبدیل عکس به PDF';
+    return edit(env,cid,mid,`${title}\n\nفایل‌های ${label} را ارسال کنید. می‌توانید چند فایل بفرستید؛ پس از ارسال همه فایل‌ها، «اتمام و پردازش» را بزنید.\n\nبرای لغو، دکمه لغو را انتخاب کنید.`,[[btn('✅ اتمام و پردازش','t:done')],[btn('↩️ بازگشت به ابزارها','t:back')],[btn('❌ لغو','m:home')]]);
+  }
+  if(a==='split'){
+    await state(env,cid,'split_range_wait');
+    return edit(env,cid,mid,'✂️ تقطیع PDF\n\nابتدا شماره صفحه‌های موردنظر را به‌صورت پیام متنی ارسال کنید.\n\nنمونه‌ها:\n• 1-5\n• 1-3,7,9-11\n\nپس از دریافت محدوده، فایل PDF را ارسال می‌کنید. انتخاب صفحات فقط با پیام متنی انجام می‌شود.',[[btn('↩️ بازگشت به ابزارها','t:back')],[btn('❌ لغو','m:home')]]);
+  }
+  if(a==='pdf2img'){
+    await state(env,cid,'pdf2img_wait');
+    return edit(env,cid,mid,`📄 تبدیل PDF به عکس\n\nفایل PDF را ارسال کنید. سقف مجاز: ${env.MAX_PDF_PAGES||300} صفحه.\n\nپیش از پردازش، زمان انتظار تقریبی اعلام می‌شود.`,[[btn('↩️ بازگشت به ابزارها','t:back')],[btn('❌ لغو','m:home')]]);
+  }
+  if(a==='translate'){
+    await state(env,cid,'translate_wait');
+    return edit(env,cid,mid,'🌐 متن موردنظر برای ترجمه را ارسال کنید.',[[btn('↩️ بازگشت به ابزارها','t:back')],[btn('❌ لغو','m:home')]])
+  }
+}
 if(data.startsWith('a:payok:')||data.startsWith('a:payno:')){
   if(!admin&&!payReviewer)return send(env,cid,'⛔ اجازه بررسی پرداخت را ندارید.');
   const id=Number(data.split(':')[2]);
@@ -403,20 +441,31 @@ if(data.startsWith('a:subject:existing:')){let st=await getState(env,cid),i=Numb
 if(data==='a:chapter:new'){let st=await getState(env,cid);if(st.action!=='admin_chapter_choice')return;await state(env,cid,'admin_chapter',st.payload);return send(env,cid,'نام فصل یا بخش جدید را ارسال کنید:')}
 if(data.startsWith('a:chapter:existing:')){let st=await getState(env,cid),i=Number(data.split(':')[3]),chapter=st.payload.chapters?.[i];if(st.action!=='admin_chapter_choice'||!chapter)return;st.payload.chapter=chapter;return beginAdminFiles(env,cid,st.payload)}if(data==='a:manage')return edit(env,cid,mid,'مدیریت محتوا:',[[btn('درسنامه','a:manage:note')]]);if(data.startsWith('a:manage:')){await state(env,cid,'admin_manage_grade',{kind:data.split(':')[2]});return edit(env,cid,mid,'پایه:',GRADES.map(g=>[btn(g,'a:managegrade:'+g)]))}if(data.startsWith('a:managegrade:')){let st=await getState(env,cid),g=data.slice(14);let r=await env.DB.prepare('SELECT * FROM notes WHERE kind=? AND grade=? ORDER BY id DESC LIMIT 40').bind(st.payload.kind,g).all();return edit(env,cid,mid,'برای حذف انتخاب کنید:',r.results.map(n=>[btn(`${n.title} | ${n.subject}/${n.chapter}`,`a:del:${n.id}`)]))}if(data.startsWith('a:del:')){await env.DB.prepare('DELETE FROM notes WHERE id=?').bind(Number(data.slice(6))).run();await log(env,cid,'content_deleted',data.slice(6));return send(env,cid,'محتوا حذف شد.')}if(data==='a:stats'){let s=await stats(env);return send(env,cid,`کاربران: ${s.users}\nاشتراک فعال: ${s.active_subscriptions}\nپرداخت در انتظار: ${s.pending_payments}`)}if(data==='a:setpay'){await state(env,cid,'admin_pay_id_wait');return send(env,cid,'شناسه عددی مدیر بررسی فیش را ارسال کنید.')}}}
 async function getSoroushFile(env,fileId,maxBytes=Number(env.MAX_UPLOAD_MB||40)*1024*1024){
-  const meta=await api(env,'getFile',{file_id:fileId});
-  if(!meta?.ok)throw Error(meta?.description||'دریافت مشخصات فایل از سروش ناموفق بود');
-  const fileSize=Number(meta.result?.file_size||meta.result?.fileSize||0);
-  if(fileSize>maxBytes)throw Error('حجم فایل از سقف مجاز بیشتر است.');
-  const path=meta.result?.file_path||meta.result?.filePath||meta.result?.path;
-  if(!path)throw Error('API سروش مسیر دانلود فایل را برنگرداند؛ قالب پاسخ getFile باید بررسی شود.');
-  const url=path.startsWith('http')?path:`https://api.splus.ir/file/bot${env.BOT_TOKEN}/${String(path).replace(/^\//,'')}`;
-  const r=await fetch(url,{signal:AbortSignal.timeout(30000)});
-  if(!r.ok)throw Error(`دانلود فایل از سروش ناموفق بود (${r.status})`);
-  const declared=Number(r.headers.get('content-length')||0);
-  if(declared>maxBytes)throw Error('حجم فایل از سقف مجاز بیشتر است.');
-  const bytes=new Uint8Array(await r.arrayBuffer());
-  if(bytes.byteLength>maxBytes)throw Error('حجم فایل از سقف مجاز بیشتر است.');
-  return bytes;
+  let lastError;
+  for(let attempt=0;attempt<3;attempt++){
+    try{
+      const meta=await api(env,'getFile',{file_id:fileId});
+      if(!meta?.ok)throw Error(meta?.description||'دریافت مشخصات فایل از سروش ناموفق بود');
+      const info=meta.result||{};
+      const fileSize=Number(info.file_size||info.fileSize||info.size||0);
+      if(fileSize>maxBytes)throw Error('حجم فایل از سقف مجاز بیشتر است.');
+      const path=info.file_path||info.filePath||info.path||info.file_url||info.fileUrl;
+      if(!path)throw Error('API سروش مسیر دانلود فایل را برنگرداند.');
+      const url=String(path).startsWith('http')?String(path):`https://api.splus.ir/file/bot${env.BOT_TOKEN}/${String(path).replace(/^\//,'')}`;
+      const r=await fetch(url,{signal:AbortSignal.timeout(45000)});
+      if(!r.ok)throw Error(`دانلود فایل از سروش ناموفق بود (${r.status})`);
+      const declared=Number(r.headers.get('content-length')||0);
+      if(declared>maxBytes)throw Error('حجم فایل از سقف مجاز بیشتر است.');
+      const bytes=new Uint8Array(await r.arrayBuffer());
+      if(bytes.byteLength>maxBytes)throw Error('حجم فایل از سقف مجاز بیشتر است.');
+      if(!bytes.byteLength)throw Error('فایل دریافت‌شده خالی است.');
+      return bytes;
+    }catch(e){
+      lastError=e;
+      if(attempt<2)await sleep(500*(attempt+1));
+    }
+  }
+  throw lastError||Error('دریافت فایل از سروش ناموفق بود.');
 }
 async function sendBinaryDocument(env,cid,bytes,filename,caption='فایل آماده شد.'){
   const form=new FormData();form.set('chat_id',String(cid));form.set('caption',caption);
@@ -460,6 +509,26 @@ async function translateAndSend(env,cid,text){
     return send(env,cid,'🌐 ترجمه فارسی:\n\n'+result);
   }catch(e){await log(env,cid,'translation_error',String(e),'error');return send(env,cid,'⚠️ ترجمه انجام نشد. خطا در سرویس‌های ترجمه ثبت شد؛ لطفاً کمی بعد دوباره تلاش کنید.');}
 }
+function parsePdfPageSelection(input){
+  const normalized=String(input||'')
+    .replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d))
+    .replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d))
+    .replace(/[،؛;]/g,',')
+    .replace(/[–—]/g,'-')
+    .replace(/\s+/g,'');
+  if(!normalized||!/^[0-9,-]+$/.test(normalized))return null;
+  const pages=[];
+  for(const part of normalized.split(',')){
+    if(!part)return null;
+    const m=part.match(/^(\d+)(?:-(\d+))?$/);
+    if(!m)return null;
+    const start=Number(m[1]),end=Number(m[2]||m[1]);
+    if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<1||end<start||end-start>300)return null;
+    for(let n=start;n<=end;n++)if(!pages.includes(n))pages.push(n);
+    if(pages.length>300)return null;
+  }
+  return pages.length?pages:null;
+}
 async function runProcessor(env,cid,action,payload){
   if(!(await active(env,cid)))return requireSub(env,cid);
   // Give the user an honest, operation-specific waiting estimate before expensive work starts.
@@ -469,9 +538,9 @@ async function runProcessor(env,cid,action,payload){
   else if(action==='merge') estimate=mb>20?'حدود ۳۰ تا ۹۰ ثانیه':'حدود ۱۵ تا ۴۵ ثانیه';
   else if(action==='split') estimate=mb>20?'حدود ۲۰ تا ۶۰ ثانیه':'حدود ۱۰ تا ۳۰ ثانیه';
   else estimate=mb>20?'حدود ۲۰ تا ۶۰ ثانیه':'حدود ۱۰ تا ۳۰ ثانیه';
-  const started=await send(env,cid,`⏳ فایل دریافت شد و پردازش شروع می‌شود.\nزمان انتظار تخمینی: ${estimate}\n\nلطفاً تا ارسال فایل نهایی، دوباره درخواست را ارسال نکنید.`);
+  const started=await send(env,cid,`⏳ فایل دریافت شد؛ پردازش آغاز شد.\n\n🕒 زمان انتظار تقریبی: ${estimate}\nاین زمان با توجه به حجم فایل، تعداد صفحات و سرعت سرویس ممکن است تغییر کند.\n\nلطفاً درخواست را دوباره ارسال نکنید؛ نتیجه همین‌جا اعلام می‌شود.`);
   const progressId=started?.result?.message_id;
-  const updateProgress=async message=>{if(progressId)await api(env,'editMessageText',{chat_id:cid,message_id:progressId,text:message});};
+  const updateProgress=async message=>{if(progressId)await api(env,'editMessageText',{chat_id:cid,message_id:progressId,text:message}).catch(()=>{});};
   try{
     const max=Number(env.MAX_UPLOAD_MB||40)*1024*1024;
     const load=async f=>{
@@ -486,10 +555,11 @@ async function runProcessor(env,cid,action,payload){
       for(const f of payload.files||[]){const bytes=await load(f);const doc=await PDFDocument.load(bytes,{ignoreEncryption:false});count+=doc.getPageCount();if(count>Number(env.MAX_PDF_PAGES||300))throw Error('تعداد صفحات مجموع فایل‌ها از سقف مجاز بیشتر است.');const pages=await out.copyPages(doc,doc.getPageIndices());for(const page of pages)out.addPage(page)}
       output=await out.save();filename='hamyar-merged.pdf';
     }else if(action==='split'){
-      const bytes=await load({file_id:payload.file_id});const src=await PDFDocument.load(bytes);const total=src.getPageCount(),a=Number(payload.start_page),b=Number(payload.end_page);
-      if(!Number.isInteger(a)||!Number.isInteger(b)||a<1||b<a||b>total)throw Error(`بازه نامعتبر است؛ فایل ${total} صفحه دارد.`);
-      if(b-a+1>Number(env.MAX_PDF_PAGES||300))throw Error('تعداد صفحات انتخاب‌شده از سقف مجاز بیشتر است.');
-      const out=await PDFDocument.create();const pages=await out.copyPages(src,Array.from({length:b-a+1},(_,i)=>a-1+i));for(const page of pages)out.addPage(page);output=await out.save();filename=`hamyar-pages-${a}-${b}.pdf`;
+      const bytes=await load({file_id:payload.file_id});const src=await PDFDocument.load(bytes);const total=src.getPageCount();
+      const selected=Array.isArray(payload.pages)?payload.pages.map(Number):[];
+      if(!selected.length||selected.some(n=>!Number.isInteger(n)||n<1||n>total))throw Error(`شماره صفحات نامعتبر است؛ این فایل ${total} صفحه دارد. لطفاً صفحات را دوباره به‌صورت متن ارسال کنید.`);
+      if(selected.length>Number(env.MAX_PDF_PAGES||300))throw Error('تعداد صفحات انتخاب‌شده از سقف مجاز بیشتر است.');
+      const out=await PDFDocument.create();const pages=await out.copyPages(src,selected.map(n=>n-1));for(const page of pages)out.addPage(page);output=await out.save();filename=`hamyar-pages-${selected.length}-selected.pdf`;
     }else if(action==='img2pdf'){
       const out=await PDFDocument.create();let count=0;
       for(const f of payload.files||[]){const bytes=await load(f);let img;try{img=await out.embedJpg(bytes)}catch{try{img=await out.embedPng(bytes)}catch{throw Error('فرمت تصویر پشتیبانی نمی‌شود؛ عکس را با فرمت JPG یا PNG ارسال کنید.')}}
@@ -537,13 +607,21 @@ if(['merge','img2pdf'].includes(st.action)&&(m.photo?.length||m.document)){
   const fileSize=isPhoto?Number(m.photo.at(-1).file_size||0):Number(m.document.file_size||0);
   if(fileSize>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');
   p.files=p.files||[];p.files.push({file_id:file,type:isPhoto?'photo':'document',file_size:fileSize});p.total_size=(Number(p.total_size)||0)+fileSize;await state(env,cid,st.action,p);
-  return send(env,cid,`📥 فایل ${p.files.length} دریافت شد. پس از پایان، دکمه اتمام و پردازش را بزنید.`);
+  return send(env,cid,`📥 فایل ${p.files.length} دریافت شد.\nبرای افزودن فایل بعدی، آن را ارسال کنید. وقتی تمام شد، دکمه «اتمام و پردازش» را در پیام ابزار بزنید.`);
 }
-if(st.action==='split_wait'&&m.document){
-  if((m.document.mime_type||'').toLowerCase()!=='application/pdf'&&!/\.pdf$/i.test(m.document.file_name||''))return send(env,cid,'برای تقطیع، فقط فایل PDF ارسال کنید.');
-  if(Number(m.document.file_size||0)>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');
-  await state(env,cid,'split_range',{file_id:m.document.file_id,file_size:Number(m.document.file_size||0)});return send(env,cid,'📄 فایل دریافت شد.\n\nشماره صفحات موردنظر را فقط به‌صورت پیام متنی ارسال کنید؛ مثال: 1-5\n\nبرای لغو، «🏠 منوی اصلی» را بفرستید.')
-}if(st.action==='split_range'&&txt){const normalized=txt.replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d));if(!/^\s*\d+\s*[-–]\s*\d+\s*$/.test(normalized))return send(env,cid,'⚠️ قالب صفحات معتبر نیست. لطفاً فقط بازه را به‌صورت متن و مانند 1-5 ارسال کنید.');let [a,b]=normalized.split(/[-–]/).map(Number);if(a<1||b<a)return send(env,cid,'⚠️ بازه صفحات نامعتبر است. نمونه صحیح: 1-5');return runProcessor(env,cid,'split',{file_id:p.file_id,file_size:p.file_size,start_page:a,end_page:b})}if(st.action==='pdf2img_wait'&&m.document){
+if(st.action==='split_range_wait'&&txt){
+   const pages=parsePdfPageSelection(txt);
+   if(!pages)return send(env,cid,'⚠️ قالب صفحات معتبر نیست. نمونه‌های صحیح: 1-5 یا 1-3,7,9-11. لطفاً شماره صفحات را فقط به‌صورت متن بفرستید.');
+   await state(env,cid,'split_file_wait',{pages});
+   return send(env,cid,`✅ محدوده صفحات ثبت شد: ${pages.join('، ')}\n\nحالا فایل PDF را ارسال کنید. پس از دریافت فایل، تقطیع آغاز می‌شود.`);
+ }
+ if(st.action==='split_file_wait'&&m.document){
+   if((m.document.mime_type||'').toLowerCase()!=='application/pdf'&&!/\\.pdf$/i.test(m.document.file_name||''))return send(env,cid,'برای تقطیع، فقط فایل PDF ارسال کنید.');
+   const fileSize=Number(m.document.file_size||0);
+   if(fileSize>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');
+   return runProcessor(env,cid,'split',{file_id:m.document.file_id,file_size:fileSize,pages:p.pages});
+ }
+ if(st.action==='pdf2img_wait'&&m.document){
   if((m.document.mime_type||'').toLowerCase()!=='application/pdf'&&!/\.pdf$/i.test(m.document.file_name||''))return send(env,cid,'برای تبدیل PDF به تصویر، فقط فایل PDF ارسال کنید.');
   if(Number(m.document.file_size||0)>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');
   return runProcessor(env,cid,'pdf2img',{file_id:m.document.file_id,file_size:Number(m.document.file_size||0)});
