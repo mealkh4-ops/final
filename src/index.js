@@ -1332,20 +1332,50 @@ async function webhook(req,env,ctx,url){
 }
 function rubikaHash53(value){let h=0xcbf29ce484222325n;for(const c of new TextEncoder().encode(String(value))){h^=BigInt(c);h=BigInt.asUintN(64,h*0x100000001b3n)}return Number(h&0x1fffffffffffffn)||1}
 function rubikaQueueId(time,identity){let t=Number(time||0);if(t>1e12)t=Math.floor(t/1000);if(t<1e9)t=Math.floor(Date.now()/1000);const tail=rubikaHash53(identity)%1000000;return t*1000000+tail}
-function normalizeRubikaUpdate(u){
-  let msg=u?.new_message||u?.updated_message||u?.inline_message||u?.message||null;
-  if(!msg&&u?.type==='StartedBot')msg={chat_id:u.chat_id,sender_id:u.sender_id,message_id:u.message_id,time:u.time,text:'/start'};
-  const rawChat=String(msg?.chat_id||u?.chat_id||msg?.chat?.chat_id||'');if(!rawChat)return null;
-  if(u?.type==='StoppedBot'||u?.type==='RemovedMessage')return null;
-  const cid='rubika:'+rawChat;const sender=String(msg?.sender_id||msg?.chat?.user_id||u?.sender_id||'');
-  const button=String(msg?.aux_data?.button_id||u?.event_data?.button_id||u?.aux_data?.button_id||'');
-  const fid=msg?.file?.file_id;const fname=String(msg?.file?.file_name||'');const mime=/\.pdf$/i.test(fname)?'application/pdf':/\.png$/i.test(fname)?'image/png':/\.(jpe?g)$/i.test(fname)?'image/jpeg':'application/octet-stream';
-  const base={message_id:String(msg?.message_id||u?.message_id||''),chat:{id:cid},from:{id:sender,first_name:String(msg?.chat?.first_name||u?.chat?.first_name||msg?.sender_name||''),username:String(msg?.chat?.username||u?.chat?.username||'')},text:String(msg?.text||'')};
-  if(fid){base.document={file_id:String(fid),file_name:fname,mime_type:mime};if(/^image\//.test(mime))base.photo=[{file_id:String(fid)}]}
-  const updateId=rubikaQueueId(msg?.time||u?.time,JSON.stringify([rawChat,msg?.message_id,sender,button,base.text,fid||'']));
-  if(button)return {update_id:updateId,callback_query:{id:String(msg?.message_id||updateId),data:button,message:{message_id:base.message_id,chat:{id:cid}},__acknowledged:true}};
-  const startId=String(msg?.aux_data?.start_id||u?.aux_data?.start_id||'');
-  if(u?.type==='StartedBot')base.text='/start';
+function normalizeRubikaUpdate(input){
+  // Rubika may deliver the Update directly or inside an envelope (data/update/payload).
+  // Walk only known envelope fields; never inspect or log message contents here.
+  const chain=[];const seen=new Set();let u=input;
+  for(let depth=0;u&&typeof u==='object'&&depth<6&&!seen.has(u);depth++){
+    seen.add(u);chain.push(u);
+    const next=u.update||u.data?.update||u.data||u.payload||u.event||u.body;
+    if(!next||typeof next!=='object'||next===u)break;
+    u=next;
+  }
+  const root=chain[0]||{};let msg=null,owner=root;
+  for(const node of chain){
+    const candidate=node.new_message||node.updated_message||node.inline_message||node.message;
+    if(candidate&&typeof candidate==='object'){msg=candidate;owner=node;break;}
+  }
+  if(!msg){
+    const started=chain.find(x=>String(x.type||'').toLowerCase()==='startedbot');
+    if(started){owner=started;msg={chat_id:started.chat_id||started.chat?.chat_id,sender_id:started.sender_id,message_id:started.message_id,time:started.time,text:'/start'};}
+  }
+  if(!msg)return null;
+  const inheritedChat=chain.map(x=>x.chat_id||x.chat?.chat_id||x.chat?.id).find(Boolean);
+  const rawChat=String(msg.chat_id||msg.chat?.chat_id||msg.chat?.id||inheritedChat||'');
+  if(!rawChat)return null;
+  const kind=String(owner.type||root.type||'').toLowerCase();
+  if(kind==='stoppedbot'||kind==='removedmessage')return null;
+  const cid='rubika:'+rawChat;
+  const sender=String(msg.sender_id||msg.chat?.user_id||msg.chat?.sender_id||owner.sender_id||root.sender_id||'');
+  const aux=msg.aux_data||owner.aux_data||root.aux_data||{};
+  const eventData=owner.event_data||root.event_data||{};
+  const button=String(aux.button_id||eventData.button_id||'');
+  const file=msg.file||msg.document||null;
+  const fid=file?.file_id;
+  const fname=String(file?.file_name||file?.name||'');
+  const mime=String(file?.mime_type||(/\.pdf$/i.test(fname)?'application/pdf':/\.png$/i.test(fname)?'image/png':/\.(jpe?g)$/i.test(fname)?'image/jpeg':'application/octet-stream'));
+  const messageId=String(msg.message_id||owner.message_id||root.message_id||'');
+  const textValue=typeof msg.text==='string'?msg.text:(typeof msg.message==='string'?msg.message:'');
+  const base={message_id:messageId,chat:{id:cid},from:{id:sender,first_name:String(msg.chat?.first_name||owner.chat?.first_name||root.chat?.first_name||msg.sender_name||''),username:String(msg.chat?.username||owner.chat?.username||root.chat?.username||'')},text:textValue};
+  if(fid){base.document={file_id:String(fid),file_name:fname,mime_type:mime};if(/^image\//i.test(mime))base.photo=[{file_id:String(fid)}];}
+  const time=msg.time||owner.time||root.time;
+  const identity=JSON.stringify([rawChat,messageId,sender,button,base.text,fid||'',kind]);
+  const updateId=rubikaQueueId(time,identity);
+  if(button)return {update_id:updateId,callback_query:{id:String(messageId||updateId),data:button,message:{message_id:messageId,chat:{id:cid}},__acknowledged:true}};
+  const startId=String(aux.start_id||'');
+  if(kind==='startedbot')base.text='/start';
   if(startId)base.text=`/start ref_${startId.replace(/^ref_/,'')}`;
   if(!base.text&&!base.document)return null;
   return {update_id:updateId,message:base};
@@ -1358,8 +1388,12 @@ async function rubikaWebhook(req,env,ctx,url){
   const secret=String(env.RUBIKA_WEBHOOK_SECRET||'');if(!/^[A-Za-z0-9_-]{24,128}$/.test(secret))return json({ok:false,error:'RUBIKA_WEBHOOK_SECRET باید حداقل ۲۴ نویسه باشد.'},503);
   if(url.pathname.split('/')[2]!==secret)return json({ok:false},403);if(!env.RUBIKA_BOT_TOKEN)return json({ok:false,error:'RUBIKA_BOT_TOKEN تنظیم نشده است.'},503);
   const raw=await req.text();if(raw.length>256*1024)return json({ok:false,error:'payload too large'},413);let body;try{body=JSON.parse(raw)}catch{return json({ok:false},400)}
-  const normalized=normalizeRubikaUpdate(body);if(!normalized)return json({ok:true,ignored:true});
-  await enqueueRubikaUpdate(env,normalized);const cid=String((normalized.callback_query?.message||normalized.message)?.chat?.id||'');if(cid)ctx.waitUntil(drainChatQueue(env,cid));return json({ok:true});
+  const incoming=Array.isArray(body?.updates)?body.updates:(Array.isArray(body?.data?.updates)?body.data.updates:[body]);
+  let accepted=0;const chats=new Set();
+  for(const item of incoming){const normalized=normalizeRubikaUpdate(item);if(!normalized)continue;await enqueueRubikaUpdate(env,normalized);const cid=String((normalized.callback_query?.message||normalized.message)?.chat?.id||'');if(cid)chats.add(cid);accepted++;}
+  for(const cid of chats)ctx.waitUntil(drainChatQueue(env,cid));
+  if(!accepted){const keys=body&&typeof body==='object'?Object.keys(body).slice(0,20).join(','):'non-object';log(env,null,'rubika_update_unrecognized',`keys=${keys}; type=${String(body?.type||'')}`,'warning');}
+  return json({ok:true,accepted,ignored:accepted===0});
 }
 async function setupRubika(req,env,url){
   const key=req.headers.get('X-Admin-Key')||url.searchParams.get('key');if(!env.ADMIN_DASHBOARD_KEY||key!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
