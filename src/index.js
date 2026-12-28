@@ -776,16 +776,21 @@ function mathNode(tex,display){
 }
 function upgradeMath(root){
  if(!root||!window.MathJax||typeof MathJax.tex2svg!=='function')return;
- root.querySelectorAll('.math-source[data-tex]:not([data-rendered="1"])').forEach(function(el){
+ root.querySelectorAll('.math-source[data-tex]').forEach(function(el){
+  // Guard against overlapping startup callbacks: one source node must produce one SVG.
+  if(el.getAttribute('data-rendered')==='1'||el.getAttribute('data-rendering')==='1')return;
+  el.setAttribute('data-rendering','1');
   try{
    var tex=el.getAttribute('data-tex')||'';
    var display=el.getAttribute('data-display')==='1';
    var node=MathJax.tex2svg(tex,{display:display});
-   if(!node)return;
+   if(!node){el.removeAttribute('data-rendering');return;}
    var err=node.querySelector&&node.querySelector('mjx-merror,[data-mml-node="merror"]');
-   if(err){el.classList.add('math-error');return;}
-   el.textContent='';el.appendChild(node);el.setAttribute('data-rendered','1');
-  }catch(e){el.classList.add('math-error');}
+   if(err){el.classList.add('math-error');el.removeAttribute('data-rendering');return;}
+   el.replaceChildren(node);
+   el.setAttribute('data-rendered','1');
+   el.removeAttribute('data-rendering');
+  }catch(e){el.classList.add('math-error');el.removeAttribute('data-rendering');}
  });
 }
 function plainText(s){return esc(s).replace(/\n/g,'<br>')}
@@ -871,7 +876,7 @@ function makeTimerDraggable(){var box=$('timerWidget'),handle=$('timerDrag'),dra
  handle.addEventListener('pointermove',function(e){if(!drag)return;var x=Math.max(4,Math.min(window.innerWidth-box.offsetWidth-4,left+e.clientX-sx));var y=Math.max(4,Math.min(window.innerHeight-box.offsetHeight-4,top+e.clientY-sy));box.style.left=x+'px';box.style.top=y+'px';box.style.right='auto';box.style.bottom='auto'});
  function stop(){drag=false}handle.addEventListener('pointerup',stop);handle.addEventListener('pointercancel',stop);
 }
-makeTimerDraggable();
+// Timer remains in normal document flow; dragging is intentionally disabled.
 $('startExam').onclick=function(){minutes=selectedMinutes;negativeMarking=document.querySelector('input[name="negative"]:checked').value==='yes';var theme=document.querySelector('input[name="theme"]:checked').value;document.body.classList.toggle('dark',theme==='dark');$('setupModal').classList.add('hidden');var deadline=Date.now()+minutes*60000;function tick(){if(finished)return;var sec=Math.max(0,Math.ceil((deadline-Date.now())/1000));$('timer').textContent=String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');if(sec<=0)finish()}clock=setInterval(tick,250);tick();render()};
 
 `;
@@ -924,20 +929,20 @@ body.dark .watermark{background:#1e293b!important;color:#e2e8f0!important;border
 body.dark mjx-container,body.dark mjx-container[jax],body.dark .mj,body.dark .math-source,body.dark .mjx-container *{color:#f8fafc!important}
 body.dark mjx-container[jax="SVG"] svg,body.dark mjx-container[jax="SVG"] path,body.dark .mj svg,body.dark .mj svg path{fill:#f8fafc!important;stroke:#f8fafc!important}
 body.dark mjx-container[jax="CHTML"] .mjx-math,body.dark mjx-container[jax="CHTML"] .mjx-char{color:#f8fafc!important}
-.timer-widget{position:fixed;z-index:40;right:16px;bottom:16px;min-width:145px;max-width:calc(100vw - 24px);border:1px solid #cbd5e1;border-radius:15px;background:rgba(255,255,255,.97);box-shadow:0 8px 28px #0f172a30;padding:7px;touch-action:none}
-.timer-drag{display:flex;align-items:center;gap:9px;cursor:move;user-select:none}
+.timer-widget{position:static;z-index:auto;width:max-content;min-width:145px;max-width:100%;margin:12px 0 12px auto;border:1px solid #cbd5e1;border-radius:15px;background:rgba(255,255,255,.97);box-shadow:0 4px 14px #0f172a18;padding:7px;touch-action:auto}
+.timer-drag{display:flex;align-items:center;gap:9px;cursor:default;user-select:none}
 .timer-drag>span{font-size:10px;color:#64748b;white-space:nowrap}
 .timer-widget .timer{font-size:20px;padding:5px 9px;min-width:82px;text-align:center}
 .duration-buttons{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-top:12px}
 .duration-buttons button{background:#e8eef7;color:#26364d;box-shadow:none;border:2px solid transparent}
 .duration-buttons button.chosen{background:#dbeafe;color:#1d4ed8;border-color:#2563eb}
 .duration-buttons button:focus-visible{outline:3px solid #60a5fa;outline-offset:2px}
-@media(max-width:480px){.timer-widget{right:9px;bottom:9px}.timer-drag>span{font-size:9px}.timer-widget .timer{font-size:18px}}
+@media(max-width:480px){.timer-widget{margin:10px 0 10px auto;max-width:100%}.timer-drag>span{font-size:9px}.timer-widget .timer{font-size:18px}}
 body.dark .timer-widget{background:#172033!important;border-color:#64748b!important}
 body.dark .timer-drag>span{color:#cbd5e1!important}
 body.dark .duration-buttons button{background:#334155!important;color:#f1f5f9!important}
 body.dark .duration-buttons button.chosen{background:#1e40af!important;color:#fff!important;border-color:#93c5fd!important}
-</style></head><body><div class="watermark">@hamyarr_bot · ID: ${escapeHtml(meta.chat_id||'نامشخص')}</div><main class="wrap"><header class="top"><div><div class="brand">همیار بات | @hamyarr_bot</div><h2 style="margin:5px 0 6px">آزمون اختصاصی شما</h2><div class="muted" id="meta"></div><div class="muted">شناسه دانش‌آموز: <b>${escapeHtml(meta.chat_id||'نامشخص')}</b></div></div></header><aside id="timerWidget" class="timer-widget" aria-label="زمان باقی‌مانده"><div id="timerDrag" class="timer-drag" title="برای جابه‌جایی بکشید"><span>زمان</span><div class="timer" id="timer">--:--</div></div></aside>
+</style></head><body><div class="watermark">@hamyarr_bot · ID: ${escapeHtml(meta.chat_id||'نامشخص')}</div><main class="wrap"><header class="top"><div><div class="brand">همیار بات | @hamyarr_bot</div><h2 style="margin:5px 0 6px">آزمون اختصاصی شما</h2><div class="muted" id="meta"></div><div class="muted">شناسه دانش‌آموز: <b>${escapeHtml(meta.chat_id||'نامشخص')}</b></div></div></header><aside id="timerWidget" class="timer-widget" aria-label="زمان باقی‌مانده"><div id="timerDrag" class="timer-drag" title="برای جابه‌جایی بکشید"><span>زمان باقی‌مانده · جابه‌جایی</span><div class="timer" id="timer">--:--</div></div></aside>
 <section class="top" id="progressCard"><div style="flex:1"><div id="progressText" class="muted"></div><div class="progress"><div class="bar" id="bar"></div></div></div><div class="muted" id="answered"></div></section><section class="card" id="exam"><div class="muted" id="number"></div><p class="qtitle qtext" id="question"></p><div class="opts" id="options"></div><div class="actions"><button class="secondary" id="prev">قبلی</button><button id="next">بعدی</button><button class="secondary" id="submit">پایان آزمون و مشاهده نتیجه</button></div><div class="confirm hidden" id="confirmBox"><div id="confirmText"></div><button id="confirmYes">بله، پایان آزمون</button><button class="secondary" id="confirmNo">ادامه آزمون</button></div></section><section class="card" id="navCard"><strong>رفتن به سؤال</strong><div class="nav" id="nav"></div></section><section class="card hidden" id="result"><div class="result"><div class="ring"><svg viewBox="0 0 36 36"><circle class="track" cx="18" cy="18" r="15.9155"/><circle id="arc" cx="18" cy="18" r="15.9155"/></svg><div id="pct">۰٪</div></div><h2 id="msg"></h2><div class="stats" id="stats"></div><p class="muted" id="typeSummary"></p><div class="tabs" id="tabs" role="tablist"></div><div id="review"></div></div><div class="actions"><button onclick="window.print()">🖨 چاپ نتیجه</button></div></section><footer class="muted footer"><div class="brand">همیار بات | @hamyarr_bot</div>این آزمون توسط دستیار هوشمند دانش‌آموز ایرانی ساخته شده است.<span class="chatid">Chat ID: ${escapeHtml(meta.chat_id||'نامشخص')}</span></footer></main>
 <section id="setupModal" role="dialog" aria-modal="true" aria-labelledby="setupTitle"><div class="setup-panel"><h2 id="setupTitle">🌟 به آزمون همیار خوش آمدید!</h2><p>قبل از شروع، تنظیمات آزمون را مشخص کنید. این مرحله برای شروع آزمون الزامی است.</p><div class="setup-row"><b>۱. پوسته آزمون</b><label><input type="radio" name="theme" value="light" checked> روشن</label><label><input type="radio" name="theme" value="dark"> تاریک</label></div><div class="setup-row"><b>۲. نمره منفی</b><label><input type="radio" name="negative" value="no" checked> بدون نمره منفی</label><label><input type="radio" name="negative" value="yes"> با نمره منفی (هر ۳ پاسخ غلط، یک پاسخ درست کسر می‌شود)</label></div><div class="setup-row duration-row"><b>۳. زمان آزمون</b><div class="duration-buttons"><button type="button" data-minutes="5" aria-pressed="false">۵ دقیقه</button><button type="button" data-minutes="10" aria-pressed="false">۱۰ دقیقه</button><button type="button" data-minutes="20" class="chosen" aria-pressed="true">۲۰ دقیقه</button><button type="button" data-minutes="30" aria-pressed="false">۳۰ دقیقه</button></div></div><button id="startExam" style="width:100%">شروع آزمون</button><p id="setupError" class="muted" role="alert"></p></div></section><script>const DATA=${data};const DURATION_MIN=${minutes};</script>
 <script>${EXAM_MATH_JS}${EXAM_APP_JS}</script>${MATHJAX_TAG}</body></html>`;
