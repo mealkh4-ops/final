@@ -38,3 +38,6 @@ SUPPORT_USERNAME = "support"
 # Optional processor for PDF/image jobs; do not put secret values here.
 
 BALE_BOT_USERNAME = "hamyarpaybot"
+
+# نام کاربری عمومی ربات روبیکا، بدون @ (اختیاری اما برای لینک دعوت لازم است)
+RUBIKA_BOT_USERNAME = "hamyarr_bbot"
