@@ -968,7 +968,7 @@ body.dark .watermark{background:#1e293b!important;color:#e2e8f0!important;border
 body.dark mjx-container,body.dark mjx-container[jax],body.dark .mj,body.dark .math-source,body.dark .mjx-container *{color:#f8fafc!important}
 body.dark mjx-container[jax="SVG"] svg,body.dark mjx-container[jax="SVG"] path,body.dark .mj svg,body.dark .mj svg path{fill:#f8fafc!important;stroke:#f8fafc!important}
 body.dark mjx-container[jax="CHTML"] .mjx-math,body.dark mjx-container[jax="CHTML"] .mjx-char{color:#f8fafc!important}
-.timer-widget{position:fixed;z-index:40;right:16px;bottom:16px;min-width:145px;max-width:calc(100vw - 24px);border:1px solid #cbd5e1;border-radius:15px;background:rgba(255,255,255,.97);box-shadow:0 8px 28px #0f172a30;padding:7px;touch-action:none}
+.timer-widget{position:fixed;z-index:40;right:16px;bottom:16px;min-width:90px;max-width:calc(100vw - 24px);border:1px solid #cbd5e1;border-radius:15px;background:rgba(255,255,255,.97);box-shadow:0 8px 28px #0f172a30;padding:7px;touch-action:none}
 .timer-drag{display:flex;align-items:center;gap:9px;cursor:move;user-select:none}
 .timer-drag>span{font-size:10px;color:#64748b;white-space:nowrap}
 .timer-widget .timer{font-size:20px;padding:5px 9px;min-width:82px;text-align:center}
