@@ -15,51 +15,41 @@ function bg(env,p){p=Promise.resolve(p).catch(()=>{});if(env.__ctx)env.__ctx.wai
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 // لاگ در پس‌زمینه و با یک batch (قبلاً ۲ کوئری پشت‌سرهم و منتظر‌مانده بود)
 function log(env,cid,event,detail='',severity='info'){const t=now();const st=[env.DB.prepare('INSERT INTO activity_log(chat_id,event,detail,created_at,severity) VALUES(?,?,?,?,?)').bind(cid?String(cid):null,event,String(detail).slice(0,1500),t,severity)];if(cid)st.push(env.DB.prepare('UPDATE users SET last_seen=?,last_action=? WHERE chat_id=?').bind(t,event,String(cid)));bg(env,env.DB.batch(st))}
-async function rubikaRequest(env,method,body={}){
-  if(!env.RUBIKA_BOT_TOKEN)return {ok:false,description:'RUBIKA_BOT_TOKEN تنظیم نشده است.'};
+async function telegramRequest(env,method,body={},multipart=false){
+  if(!env.TELEGRAM_BOT_TOKEN)return {ok:false,description:'TELEGRAM_BOT_TOKEN تنظیم نشده است.'};
   try{
-    const r=await fetch(`https://botapi.rubika.ir/v3/${env.RUBIKA_BOT_TOKEN}/${method}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(20000)});
-    const j=await r.json().catch(()=>({status:'ERROR',data:{message:'پاسخ نامعتبر API روبیکا'}}));
-    const ok=r.ok&&(j.status==='OK'||j.ok===true);
-    if(!ok)log(env,body.chat_id||null,'rubika_api_error',method+': '+JSON.stringify(j).slice(0,250),'error');
-    return {ok,result:j.data||j.result||{},description:j.data?.message||j.description||j.status};
-  }catch(e){log(env,body.chat_id||null,'rubika_api_error',method+': '+String(e).slice(0,180),'error');return {ok:false,description:String(e)}}
-}
-function rubikaKeypad(replyMarkup){
-  const rows=(replyMarkup?.inline_keyboard||[]).map(row=>row.filter(b=>!b.url).map(b=>({type:'Simple',button_text:String(b.text||'انتخاب').slice(0,60),id:String(b.callback_data||b.text||'').slice(0,128)}))).filter(row=>row.length);
-  return rows.length?{rows:rows.map(buttons=>({buttons}))}:null;
-}
-function rubikaTextWithLinks(text,replyMarkup){
-  const links=(replyMarkup?.inline_keyboard||[]).flat().filter(b=>b.url).map(b=>`${String(b.text||'لینک')}: ${String(b.url)}`);
-  return links.length?`${String(text||'')}\n\n${links.join('\n')}`:String(text||'');
+    const options=multipart?{method:'POST',body,signal:AbortSignal.timeout(45000)}:{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(20000)};
+    const r=await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`,options);
+    const j=await r.json().catch(()=>({ok:false,description:'پاسخ نامعتبر Telegram API'}));
+    if(!r.ok||!j.ok)log(env,body?.chat_id||null,'telegram_api_error',method+': '+(j.description||r.status),'error');
+    return j;
+  }catch(e){log(env,body?.chat_id||null,'telegram_api_error',method+': '+String(e).slice(0,180),'error');return {ok:false,description:String(e)}}
 }
 async function api(env,method,params={}){
   env.__calls=(env.__calls||0)+1;
   const rawChat=String(params.chat_id??'');
-  if(rawChat.startsWith('rubika:')){
-    const chat_id=rawChat.slice(7);
-    if(method==='answerCallbackQuery')return {ok:true,result:{}};
+  if(rawChat.startsWith('telegram:')){
+    const chat_id=rawChat.slice(9);
+    const body={...params,chat_id};
     if(method==='sendMessage'){
-      const body={chat_id,text:rubikaTextWithLinks(params.text,params.reply_markup)};
-      const ik=rubikaKeypad(params.reply_markup);if(ik)body.inline_keypad=ik;
-      if(params.reply_markup?.keyboard){body.chat_keypad_type='New';body.chat_keypad={rows:params.reply_markup.keyboard.map(row=>({buttons:row.map(b=>({type:'Simple',button_text:String(b.text||'').slice(0,60)}))})),resize_keyboard:true,one_time_keyboard:false}}
-      return rubikaRequest(env,'sendMessage',body);
+      if(body.reply_markup?.keyboard){
+        body.reply_markup={keyboard:body.reply_markup.keyboard,resize_keyboard:true,is_persistent:true};
+      }
+      return telegramRequest(env,'sendMessage',body);
     }
     if(method==='editMessageText'){
-      const r=await rubikaRequest(env,'editMessageText',{chat_id,message_id:String(params.message_id),text:rubikaTextWithLinks(params.text,params.reply_markup)});
-      const ik=rubikaKeypad(params.reply_markup);
-      if(r.ok&&ik){const k=await rubikaRequest(env,'editMessageKeypad',{chat_id,message_id:String(params.message_id),inline_keypad:ik});if(!k.ok)return k;}
-      return r;
+      if(!body.reply_markup?.inline_keyboard)delete body.reply_markup;
+      return telegramRequest(env,'editMessageText',body);
     }
+    if(method==='answerCallbackQuery')return telegramRequest(env,'answerCallbackQuery',{callback_query_id:params.callback_query_id,...(params.text?{text:params.text}:{}),...(params.show_alert!==undefined?{show_alert:params.show_alert}:{})});
+    if(method==='deleteMessage')return telegramRequest(env,'deleteMessage',body);
     if(method==='sendDocument'||method==='sendPhoto'){
-      const rawFile=String(params.document||params.photo||'');const file_id=rawFile.startsWith('rubika:')?rawFile.slice(7):rawFile;
-      if(!file_id)return {ok:false,description:'شناسه فایل برای ارسال در روبیکا موجود نیست.'};
-      return rubikaRequest(env,'sendFile',{chat_id,file_id,text:String(params.caption||'')});
+      const rawFile=String(params.document||params.photo||'');
+      const file_id=rawFile.startsWith('telegram:')?rawFile.slice(9):rawFile;
+      return telegramRequest(env,method,{chat_id,[method==='sendDocument'?'document':'photo']:file_id,caption:String(params.caption||'')});
     }
-    if(method==='sendFile')return rubikaRequest(env,'sendFile',{...params,chat_id});
-    if(method==='deleteMessage')return rubikaRequest(env,'deleteMessage',{chat_id,message_id:String(params.message_id)});
-    if(method==='getFile')return rubikaRequest(env,'getFile',{file_id:params.file_id});
-    return {ok:false,description:`روش ${method} برای روبیکا در این نسخه پشتیبانی نمی‌شود.`};
+    if(method==='getFile')return telegramRequest(env,'getFile',{file_id:params.file_id});
+    return {ok:false,description:`روش ${method} برای تلگرام در این نسخه پشتیبانی نمی‌شود.`};
   }
   if(!env.BOT_TOKEN)throw Error('BOT_TOKEN تنظیم نشده است');
   let r,j;try{r=await fetch(`https://api.splus.ir/bot${env.BOT_TOKEN}/${method}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(params),signal:AbortSignal.timeout(20000)});j=await r.json().catch(()=>({ok:false,description:'پاسخ نامعتبر API'}))}catch(e){j={ok:false,description:'خطای شبکه: '+String(e)};log(env,params.chat_id||null,'api_error',method+': '+j.description,'error');return j}if(!r.ok||!j.ok)log(env,params.chat_id||null,'api_error',method+': '+(j.description||r.status),'error');return j
@@ -92,7 +82,15 @@ async function sendContent(env,cid,rows){
   if(!rows.length)return send(env,cid,'برای این دسته هنوز فایلی ثبت نشده است.');
   let failed=0;
   for(const n of rows){
-    const r=await api(env,'sendDocument',{chat_id:cid,document:n.file_id,caption:`📚 ${n.title}\n${n.subject||''}${n.chapter?' / '+n.chapter:''}`});
+    let r;
+    const fileId=String(n.file_id||''),targetTelegram=String(cid).startsWith('telegram:'),sourceTelegram=fileId.startsWith('telegram:');
+    const caption=`📚 ${n.title}\n${n.subject||''}${n.chapter?' / '+n.chapter:''}`;
+    if(targetTelegram!==sourceTelegram){
+      const bytes=targetTelegram?await getSoroushFile(env,fileId):await getTelegramFile(env,fileId.slice(9));
+      r=await sendBinaryDocument(env,cid,bytes,`${String(n.title||'lesson').replace(/[\\/:*?"<>|]/g,'_').slice(0,80)}.pdf`,caption);
+    }else{
+      r=await api(env,'sendDocument',{chat_id:cid,document:sourceTelegram?fileId.slice(9):fileId,caption});
+    }
     if(!r?.ok)failed++;
   }
   if(failed)await send(env,cid,`⚠️ ارسال ${failed} فایل از ${rows.length} فایل ناموفق بود. لطفاً کمی بعد دوباره تلاش کنید.`);
@@ -101,7 +99,8 @@ async function contentMenu(env,cid,mid,kind){const u=await user(env,cid);if(!u||
 async function showStudentSubjects(env,cid,mid,kind,grade){const u=await user(env,cid);if(!await gradeActive(env,cid,grade))return requireSub(env,cid,mid);const rows=await env.DB.prepare('SELECT subject,MIN(subject_order) AS ord FROM notes WHERE kind=? AND grade=? AND (field=? OR field=\'\') GROUP BY subject ORDER BY ord,subject').bind(kind,grade,u.field||'').all();if(!rows.results.length)return send(env,cid,'هنوز محتوایی برای این پایه ثبت نشده است.');const buttons=rows.results.map((x,i)=>[btn(x.subject,`c:s:${kind}:${i}`)]);await state(env,cid,'nav_subject',{kind,grade,subjects:rows.results.map(x=>x.subject)});buttons.push([btn('🏠 منوی اصلی','m:home')]);return edit(env,cid,mid,`📚 درسنامه پایه ${grade} | درس موردنظر را انتخاب کنید:`,buttons)}
 async function adminMenu(env,cid,mid){let b=[[btn('➕ افزودن درسنامه','a:add:note')],[btn('🗂 مدیریت و حذف محتوا','a:manage')],[btn('💳 بررسی پرداخت‌ها','a:payments')],[btn('📊 آمار و گزارش','a:stats')],[btn('👤 مدیریت کاربران','a:users')],[btn('⚙️ تنظیم مدیر بررسی فیش','a:setpay')],[btn('🏠 منوی اصلی','m:home')]];if(mid)await edit(env,cid,mid,'پنل مدیریت همیار:',b);else await inline(env,cid,'پنل مدیریت همیار:',b)}
 async function isAdmin(env,cid){
-  const id=String(cid||'');if(id.startsWith('rubika:'))return String(env.RUBIKA_ADMIN_IDS||'').split(/[ ,;]+/).filter(Boolean).includes(id.slice(7));
+  const id=String(cid||'');
+  if(id.startsWith('telegram:'))return !!env.TELEGRAM_ADMIN_ID&&id.slice(9)===String(env.TELEGRAM_ADMIN_ID);
   return !!env.ADMIN_ID && id===String(env.ADMIN_ID);
 }
 async function paymentReviewerId(env){
@@ -261,9 +260,9 @@ async function revenuePanel(env,cid,mid){
   const code=await ensureReferralCode(env,cid);
   const balance=await env.DB.prepare('SELECT COALESCE(referral_credit,0) AS credit FROM users WHERE chat_id=?').bind(String(cid)).first();
   const stats=await env.DB.prepare('SELECT COUNT(*) total,COALESCE(SUM(purchased),0) bought FROM referrals WHERE inviter_id=?').bind(String(cid)).first();
-  const isRubika=String(cid).startsWith('rubika:'),link=isRubika?(env.RUBIKA_BOT_USERNAME?`https://rubika.ir/${env.RUBIKA_BOT_USERNAME}?st=${code}`:''):`https://splus.ir/${env.BOT_USERNAME||'hamyarr_bot'}?start=ref_${code}`;
+  const isTelegram=String(cid).startsWith('telegram:'),link=isTelegram?(env.TELEGRAM_BOT_USERNAME?`https://t.me/${env.TELEGRAM_BOT_USERNAME}?start=ref_${code}`:''):`https://splus.ir/${env.BOT_USERNAME||'hamyarr_bot'}?start=ref_${code}`;
   const credit=Number(balance?.credit||0),total=Number(stats?.total||0),bought=Number(stats?.bought||0);
-  const text=`💰 پنل درآمدزایی همیار\n\n💳 اعتبار قابل تسویه\n${credit.toLocaleString('fa-IR')} تومان\n\n👥 آمار دعوت‌ها\nدعوت‌شده: ${total.toLocaleString('fa-IR')} نفر\nخریدار اشتراک: ${bought.toLocaleString('fa-IR')} نفر\n\n🔑 کد دعوت اختصاصی شما\n${code}\n\n🔗 لینک دعوت\n${link||'نام کاربری ربات روبیکا هنوز توسط مدیر تنظیم نشده است.'}\n\nحداقل درخواست تسویه: ${Number(env.MIN_WITHDRAW||100000).toLocaleString('fa-IR')} تومان`;
+  const text=`💰 پنل درآمدزایی همیار\n\n💳 اعتبار قابل تسویه\n${credit.toLocaleString('fa-IR')} تومان\n\n👥 آمار دعوت‌ها\nدعوت‌شده: ${total.toLocaleString('fa-IR')} نفر\nخریدار اشتراک: ${bought.toLocaleString('fa-IR')} نفر\n\n🔑 کد دعوت اختصاصی شما\n${code}\n\n🔗 لینک دعوت\n${link||'نام کاربری ربات هنوز توسط مدیر تنظیم نشده است.'}\n\nحداقل درخواست تسویه: ${Number(env.MIN_WITHDRAW||100000).toLocaleString('fa-IR')} تومان`;
   const buttons=[[btn('💸 درخواست تسویه','m:withdraw')],[btn('🔄 به‌روزرسانی اعتبار','m:invite')],[btn('🏠 منوی اصلی','m:home')]];
   return mid?edit(env,cid,mid,text,buttons):inline(env,cid,text,buttons);
 }
@@ -398,7 +397,7 @@ async function handleExamCallback(env,cid,mid,data){
   return send(env,cid,'مرحله ناشناخته است.');
 }
 
-async function handleCallback(env,cb){let m=cb.message||{},cid=m.chat?.id,mid=m.message_id,data=cb.data||'';if(!cid)return;if(!cb.__acknowledged)bg(env,api(env,'answerCallbackQuery',{callback_query_id:cb.id}));log(env,cid,'callback',data);let u=await user(env,cid),admin=await isAdmin(env,cid),reviewAction=data==='a:payments'||data.startsWith('a:payok:')||data.startsWith('a:payno:'),payReviewer=admin||(reviewAction&&await canReviewPayments(env,cid));if(u?.is_blocked&&!admin)return send(env,cid,'⛔ دسترسی حساب شما محدود شده است.');if(data.startsWith('reg:type:')){let kind=data.split(':')[2];if(!['student','teacher'].includes(kind))return;const oldUser=await user(env,cid);if(oldUser?.role_selected&&await purchased(env,cid))return send(env,cid,'تغییر نقش یا پایه پس از اولین خرید فقط از طریق پشتیبانی انجام می‌شود. به @Akh_kh پیام دهید.');await env.DB.prepare('UPDATE users SET user_type=?,grade=?,field=?,is_approved=1,role_selected=1 WHERE chat_id=?').bind(kind,'','',String(cid)).run();if(kind==='student'){await edit(env,cid,mid,'پایه تحصیلی خود را انتخاب کنید:',GRADES.map(g=>[btn(g,'reg:grade:'+g)]))}else await menu(env,cid,mid);return}if(data.startsWith('reg:grade:')){let g=data.slice(10);if(!GRADES.includes(g))return;await env.DB.prepare('UPDATE users SET grade=?,role_selected=1 WHERE chat_id=?').bind(g,String(cid)).run();await menu(env,cid,mid);return}if(!admin&&!payReviewer&&!authenticated(u))return start(env,cid,mid);
+async function handleCallback(env,cb){let m=cb.message||{},cid=m.chat?.id,mid=m.message_id,data=cb.data||'';if(!cid)return;if(!cb.__acknowledged)bg(env,api(env,'answerCallbackQuery',{callback_query_id:cb.id,chat_id:cid}));log(env,cid,'callback',data);let u=await user(env,cid),admin=await isAdmin(env,cid),reviewAction=data==='a:payments'||data.startsWith('a:payok:')||data.startsWith('a:payno:'),payReviewer=admin||(reviewAction&&await canReviewPayments(env,cid));if(u?.is_blocked&&!admin)return send(env,cid,'⛔ دسترسی حساب شما محدود شده است.');if(data.startsWith('reg:type:')){let kind=data.split(':')[2];if(!['student','teacher'].includes(kind))return;const oldUser=await user(env,cid);if(oldUser?.role_selected&&await purchased(env,cid))return send(env,cid,'تغییر نقش یا پایه پس از اولین خرید فقط از طریق پشتیبانی انجام می‌شود. به @Akh_kh پیام دهید.');await env.DB.prepare('UPDATE users SET user_type=?,grade=?,field=?,is_approved=1,role_selected=1 WHERE chat_id=?').bind(kind,'','',String(cid)).run();if(kind==='student'){await edit(env,cid,mid,'پایه تحصیلی خود را انتخاب کنید:',GRADES.map(g=>[btn(g,'reg:grade:'+g)]))}else await menu(env,cid,mid);return}if(data.startsWith('reg:grade:')){let g=data.slice(10);if(!GRADES.includes(g))return;await env.DB.prepare('UPDATE users SET grade=?,role_selected=1 WHERE chat_id=?').bind(g,String(cid)).run();await menu(env,cid,mid);return}if(!admin&&!payReviewer&&!authenticated(u))return start(env,cid,mid);
 if(data==='m:exam'||data==='m:exam:print'||data==='m:exam:html'){if(!['student','teacher'].includes(u?.user_type))return send(env,cid,'این بخش مخصوص دانش‌آموز و معلم است.');if(u.user_type==='student'&&!((await Promise.all(GRADES.map(g=>gradeActive(env,cid,g)))).some(Boolean)))return requireSub(env,cid,mid);if(u.user_type==='teacher'&&!(await active(env,cid)))return requireSub(env,cid,mid);return examStart(env,cid,mid,data==='m:exam:print'?'print':data==='m:exam:html'?'html':'')}if(data.startsWith('ex:'))return handleExamCallback(env,cid,mid,data);if(data==='m:home'){await clearState(env,cid);return menu(env,cid,mid)}if(data==='m:payment')return paymentMenu(env,cid,mid);if(data==='p:buy'){const st=await getState(env,cid);if(st.action!=='purchase_select')return paymentMenu(env,cid,mid);const p=st.payload||{};if(!['teacher','grade','grade_bundle'].includes(p.purchase_type))return paymentMenu(env,cid,mid);let amount=p.purchase_type==='teacher'?369000:p.purchase_type==='grade'?(p.purchase_grade===u.grade?99000:69000):p.purchase_type==='grade_bundle'?String(p.purchase_grade||'').split('|').filter(g=>GRADES.includes(g)).length*69000:99000;const methodRow=await env.DB.prepare("SELECT value FROM bot_settings WHERE key='payment_method'").first();const method=methodRow?.value||'bale';if(method==='card'){const card=(await env.DB.prepare("SELECT value FROM bot_settings WHERE key='payment_card'").first())?.value||'';const holder=(await env.DB.prepare("SELECT value FROM bot_settings WHERE key='payment_holder'").first())?.value||'';if(!/^\d{16}$/.test(card)||!holder)return send(env,cid,'اطلاعات کارت‌به‌کارت هنوز توسط مدیر در پنل سایت تنظیم نشده است.');await state(env,cid,'receipt_wait',{amount,purchase_type:p.purchase_type,purchase_grade:p.purchase_grade||'',gateway:'manual'});return inline(env,cid,`💳 پرداخت کارت‌به‌کارت\nمبلغ: ${amount.toLocaleString('fa-IR')} تومان\nشماره کارت: ${card}\nبه نام: ${holder}\n\nپس از واریز، تصویر فیش یا PDF را همین‌جا ارسال کنید.`,[[btn('لغو','m:home')]]);}if(!env.BALE_BOT_USERNAME||!env.BALE_PROVIDER_TOKEN)return send(env,cid,'درگاه بله هنوز توسط مدیر پیکربندی نشده است.');const paymentRef=crypto.randomUUID().replace(/-/g,'');await env.DB.prepare("INSERT INTO payments(chat_id,amount,status,created_at,receipt_type,gateway,payment_ref,purchase_type,purchase_grade) VALUES(?,?,'pending',?,'invoice','bale',?,?,?)").bind(String(cid),amount,now(),paymentRef,p.purchase_type,p.purchase_grade||null).run();const link=`https://ble.ir/${env.BALE_BOT_USERNAME}?start=pay_${paymentRef}`;return inline(env,cid,`پرداخت اشتراک همیار\nنوع خرید: ${p.purchase_type==='teacher'?'معلم':p.purchase_type==='grade_bundle'?'پایه‌های '+String(p.purchase_grade||'').split('|').join(' و '):'پایه '+p.purchase_grade}\nمبلغ: ${amount.toLocaleString('fa-IR')} تومان (${(amount*10).toLocaleString('fa-IR')} ریال)`,[[{text:'باز کردن پرداخت در بله',url:link}],[btn('↩️ بازگشت','m:payment')]]);}
 
 if(data==='p:receipt'){await state(env,cid,'receipt_wait');return send(env,cid,'ارسال فیش دستی غیرفعال است؛ لطفاً از پرداخت کیف پول بله استفاده کنید.')}if(data==='m:profile'){let exp=await env.DB.prepare('SELECT expires_at,updated_at FROM subscriptions WHERE chat_id=?').bind(String(cid)).first();const isActive=await active(env,cid);const expiry=exp?.expires_at?faDateTime(exp.expires_at):'—';const started=exp?.updated_at?faDateTime(exp.updated_at):'—';let text=`👤 پروفایل\nنام: ${u.first_name||'—'}\nنقش: ${u.user_type==='student'?'دانش‌آموز': 'معلم'}\nپایه اصلی: ${u.grade||'—'}\nوضعیت اشتراک: ${isActive?'فعال':'غیرفعال'}\nتاریخ شروع/تمدید: ${started}\nتاریخ پایان: ${expiry}`;let buttons=[];if(!(await purchased(env,cid))){buttons.push([btn('✏️ تغییر نقش / پایه','profile:editrole')]);}else{text+='\n\nبرای تغییر نقش یا پایه پس از خرید، به @Akh_kh پیام دهید.';}if(u.user_type==='student'){const gs=await env.DB.prepare('SELECT grade,expires_at FROM grade_subscriptions WHERE chat_id=? AND is_active=1 ORDER BY grade').bind(String(cid)).all();const activeGrades=[];for(const g of GRADES)if(await gradeActive(env,cid,g))activeGrades.push(g);text+='\nپایه‌های دارای اشتراک فعال: '+(activeGrades.join('، ')||'هیچ‌کدام');if(!activeGrades.includes(u.grade))buttons.push([btn('خرید/تمدید پایه اصلی '+u.grade+' | ۹۹٬۰۰۰ تومان','profile:buyprimary')]);const unownedGrades=GRADES.filter(x=>x!==u.grade&&!activeGrades.includes(x));for(const g of unownedGrades)buttons.push([btn('خرید پایه '+g+' | ۶۹٬۰۰۰ تومان','profile:buygrade:'+g)]);if(unownedGrades.length>1)buttons.push([btn('🛒 خرید هر دو پایه دیگر | '+(unownedGrades.length*69000).toLocaleString('fa-IR')+' تومان','profile:buyall')]);}buttons.push([btn('🏠 منوی اصلی','m:home')]);return edit(env,cid,mid,text,buttons)}if(data==='profile:editrole'){if(await purchased(env,cid))return send(env,cid,'برای تغییر نقش یا پایه پس از خرید، به @Akh_kh پیام دهید.');return edit(env,cid,mid,'نقش جدید را انتخاب کنید:',[[btn('🎓 دانش‌آموز','reg:type:student')],[btn('👩‍🏫 معلم','reg:type:teacher')],[btn('↩️ بازگشت','m:profile')]])}if(data.startsWith('profile:buygrade:')){if(u.user_type!=='student')return;const grade=data.slice('profile:buygrade:'.length);if(!GRADES.includes(grade)||grade===u.grade)return send(env,cid,'پایه انتخابی معتبر نیست.');await state(env,cid,'purchase_select',{purchase_type:'grade',purchase_grade:grade});return inline(env,cid,`خرید دسترسی پایه ${grade}\nمبلغ: ۶۹٬۰۰۰ تومان`,[[btn('ادامه و پرداخت','p:buy')],[btn('بازگشت به پروفایل','m:profile')]])}if(data==='profile:buyprimary'){if(u.user_type!=='student')return;await state(env,cid,'purchase_select',{purchase_type:'grade',purchase_grade:u.grade});return inline(env,cid,`خرید/تمدید پایه اصلی ${u.grade}\nمبلغ: ۹۹٬۰۰۰ تومان`,[[btn('ادامه و پرداخت','p:buy')],[btn('بازگشت به پروفایل','m:profile')]])}if(data==='profile:buyall'){if(u.user_type!=='student')return;const activeGrades=[];for(const g of GRADES)if(await gradeActive(env,cid,g))activeGrades.push(g);const grades=GRADES.filter(g=>g!==u.grade&&!activeGrades.includes(g));if(grades.length<2)return send(env,cid,'برای خرید هم‌زمان، دست‌کم دو پایه دیگر باید فاقد اشتراک فعال باشند.');await state(env,cid,'purchase_select',{purchase_type:'grade_bundle',purchase_grade:grades.join('|')});return inline(env,cid,`خرید هم‌زمان پایه‌های ${grades.join(' و ')}\nمبلغ: ${(grades.length*69000).toLocaleString('fa-IR')} تومان`,[[btn('ادامه و پرداخت','p:buy')],[btn('بازگشت به پروفایل','m:profile')]])}if(data==='m:motivation'){return motivation(env,cid);}if(data==='m:tools'){if(!(await active(env,cid)))return requireSub(env,cid,mid);return showTools(env,cid,mid)}if(data==='m:lessons')return send(env,cid,'بخش درسنامه در حال حاضر غیرفعال است. محتوای ذخیره‌شده حذف نشده است.');if(data==='m:samples')return send(env,cid,'بخش نمونه‌سؤال فعلاً غیرفعال است.');if(data==='m:invite')return revenuePanel(env,cid,mid);if(data==='rev:accept'){await env.DB.prepare('UPDATE users SET revenue_terms_accepted_at=COALESCE(revenue_terms_accepted_at,?) WHERE chat_id=?').bind(now(),String(cid)).run();return revenuePanel(env,cid,mid)}if(data==='rev:decline')return edit(env,cid,mid,'شرایط درآمدزایی پذیرفته نشد. هر زمان خواستید می‌توانید دوباره وارد این بخش شوید.',[[btn('↩️ بازگشت به درآمدزایی','m:invite')],[btn('🏠 منوی اصلی','m:home')]]);if(data==='m:withdraw'){const revUser=await user(env,cid);if(!revUser?.revenue_terms_accepted_at)return revenuePanel(env,cid,mid);if(!(await active(env,cid)))return revenuePanel(env,cid,mid);const bal=await env.DB.prepare('SELECT COALESCE(referral_credit,0) credit FROM users WHERE chat_id=?').bind(String(cid)).first();const amount=Number(bal?.credit||0);if(amount<Number(env.MIN_WITHDRAW||100000))return send(env,cid,`حداقل مبلغ درخواست تسویه ۱۰۰٬۰۰۰ تومان است.\nاعتبار فعلی شما: ${amount.toLocaleString('fa-IR')} تومان`);await state(env,cid,'withdraw_holder',{amount});return send(env,cid,`مبلغ قابل تسویه: ${amount.toLocaleString('fa-IR')} تومان\nابتدا نام و نام خانوادگی دارنده کارت را ارسال کنید. برای افراد زیر ۱۸ سال، اطلاعات کارت ولی قانونی با اجازه ایشان وارد شود:`)}
@@ -510,28 +509,32 @@ async function getSoroushFile(env,fileId,maxBytes=Number(env.MAX_UPLOAD_MB||40)*
   }
   throw lastError||Error('دریافت فایل از سروش ناموفق بود.');
 }
-async function getRubikaFile(env,fileId,maxBytes=Number(env.MAX_UPLOAD_MB||40)*1024*1024){
-  const meta=await rubikaRequest(env,'getFile',{file_id:String(fileId)});const url=meta.result?.download_url;
-  if(!meta.ok||!url)throw Error(meta.description||'روبیکا نشانی دانلود فایل را برنگرداند');
-  const r=await fetch(url,{signal:AbortSignal.timeout(45000)});if(!r.ok)throw Error('دانلود فیش از روبیکا ناموفق بود ('+r.status+')');
-  const declared=Number(r.headers.get('content-length')||0);if(declared>maxBytes)throw Error('حجم فایل از سقف مجاز بیشتر است.');
-  const bytes=new Uint8Array(await r.arrayBuffer());if(!bytes.byteLength||bytes.byteLength>maxBytes)throw Error('فایل خالی یا بزرگ‌تر از سقف مجاز است.');return bytes;
+async function getTelegramFile(env,fileId,maxBytes=Number(env.MAX_UPLOAD_MB||40)*1024*1024){
+  const meta=await telegramRequest(env,'getFile',{file_id:String(fileId)});
+  const path=meta.result?.file_path;
+  if(!meta.ok||!path)throw Error(meta.description||'تلگرام نشانی دانلود فایل را برنگرداند');
+  const r=await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${path}`,{signal:AbortSignal.timeout(45000)});
+  if(!r.ok)throw Error('دانلود فایل از تلگرام ناموفق بود ('+r.status+')');
+  const declared=Number(r.headers.get('content-length')||0);
+  if(declared>maxBytes)throw Error('حجم فایل از سقف مجاز بیشتر است.');
+  const bytes=new Uint8Array(await r.arrayBuffer());
+  if(!bytes.byteLength||bytes.byteLength>maxBytes)throw Error('فایل خالی یا بزرگ‌تر از سقف مجاز است.');
+  return bytes;
 }
 async function sendBinaryDocument(env,cid,bytes,filename,caption='فایل آماده شد.'){
-  if(String(cid).startsWith('rubika:')){
-    const req=await rubikaRequest(env,'requestSendFile',{type:'File'});const uploadUrl=req.result?.upload_url;
-    if(!req.ok||!uploadUrl)throw Error(req.description||'دریافت نشانی آپلود فایل روبیکا ناموفق بود');
-    const form=new FormData();form.set('file',new Blob([bytes],{type:'application/octet-stream'}),filename);
-    const up=await fetch(uploadUrl,{method:'POST',body:form,signal:AbortSignal.timeout(45000)});const uj=await up.json().catch(()=>({}));
-    const fileId=uj.file_id||uj.data?.file_id;if(!up.ok||!fileId)throw Error('آپلود فایل در روبیکا ناموفق بود: '+JSON.stringify(uj).slice(0,180));
-    const sent=await rubikaRequest(env,'sendFile',{chat_id:String(cid).slice(7),file_id:fileId,text:caption});if(!sent.ok)throw Error(sent.description||'ارسال فایل در روبیکا ناموفق بود');return sent;
+  if(String(cid).startsWith('telegram:')){
+    const form=new FormData();form.set('chat_id',String(cid).slice(9));form.set('caption',caption);form.set('document',new Blob([bytes],{type:'application/octet-stream'}),filename);
+    const sent=await telegramRequest(env,'sendDocument',form,true);if(!sent.ok)throw Error(sent.description||'ارسال فایل در تلگرام ناموفق بود');return sent;
   }
   const form=new FormData();form.set('chat_id',String(cid));form.set('caption',caption);form.set('document',new Blob([bytes],{type:'application/octet-stream'}),filename);
   const r=await fetch(`https://api.splus.ir/bot${env.BOT_TOKEN}/sendDocument`,{method:'POST',body:form,signal:AbortSignal.timeout(30000)});
   const j=await r.json().catch(()=>({ok:false,description:'پاسخ نامعتبر هنگام ارسال فایل'}));if(!r.ok||!j.ok)throw Error(j.description||`ارسال فایل ناموفق بود (${r.status})`);return j;
 }
 async function sendBinaryPhoto(env,cid,bytes,filename,caption='فیش واریزی تسویه همیار',mime='image/jpeg'){
-  if(String(cid).startsWith('rubika:')){const req=await rubikaRequest(env,'requestSendFile',{type:'Image'});const uploadUrl=req.result?.upload_url;if(!req.ok||!uploadUrl)throw Error(req.description||'دریافت نشانی آپلود تصویر روبیکا ناموفق بود');const form=new FormData();form.set('file',new Blob([bytes],{type:mime}),filename);const up=await fetch(uploadUrl,{method:'POST',body:form,signal:AbortSignal.timeout(45000)});const uj=await up.json().catch(()=>({}));const fileId=uj.file_id||uj.data?.file_id;if(!up.ok||!fileId)throw Error('آپلود تصویر در روبیکا ناموفق بود');const sent=await rubikaRequest(env,'sendFile',{chat_id:String(cid).slice(7),file_id:fileId,text:caption});if(!sent.ok)throw Error(sent.description||'ارسال تصویر در روبیکا ناموفق بود');return sent}
+  if(String(cid).startsWith('telegram:')){
+    const form=new FormData();form.set('chat_id',String(cid).slice(9));form.set('caption',caption);form.set('photo',new Blob([bytes],{type:mime}),filename);
+    const sent=await telegramRequest(env,'sendPhoto',form,true);if(!sent.ok)throw Error(sent.description||'ارسال تصویر در تلگرام ناموفق بود');return sent;
+  }
   const form=new FormData();form.set('chat_id',String(cid));form.set('caption',caption);form.set('photo',new Blob([bytes],{type:mime}),filename);const r=await fetch(`https://api.splus.ir/bot${env.BOT_TOKEN}/sendPhoto`,{method:'POST',body:form,signal:AbortSignal.timeout(30000)});const j=await r.json().catch(()=>({ok:false,description:'پاسخ نامعتبر هنگام ارسال عکس'}));if(!r.ok||!j.ok)throw Error(j.description||`ارسال عکس ناموفق بود (${r.status})`);return j
 }
 
@@ -652,9 +655,9 @@ if(st.action==='withdraw_card'&&txt){
   const adminId=env.ADMIN_ID;if(adminId)await send(env,adminId,`درخواست تسویه جدید #${withdrawal.id}\nکاربر: ${cid}\nمبلغ: ${amount.toLocaleString('fa-IR')} تومان\nنام دارنده کارت: ${p.cardholder_name||'—'}\nشماره کارت: ${card}\nبرای مدیریت و ارسال فیش، از داشبورد سایت وارد بخش «تسویه حساب‌ها» شوید.`);
   await clearState(env,cid);return send(env,cid,'درخواست تسویه شما برای بررسی مدیر ارسال شد.');
 }
-if(st.action==='receipt_wait'&&(m.photo?.length||m.document)){if(m.document&&!/^(application\/pdf|image\/(jpeg|png))$/i.test(m.document.mime_type||''))return send(env,cid,'لطفاً تصویر فیش یا PDF ارسال کنید.');let file=m.photo?.at(-1)?.file_id||m.document?.file_id,type=m.document?.mime_type==='application/pdf'?'document':'photo';if(String(cid).startsWith('rubika:'))file='rubika:'+String(file||'');let purchase=st.payload||{};let receiptAmount=Number(purchase.amount|| (u.user_type==='teacher'?369000:99000));let ins=await env.DB.prepare("INSERT INTO payments(chat_id,amount,receipt_file_id,status,created_at,receipt_type,gateway,purchase_type,purchase_grade) VALUES(?,?,?, 'pending',?,?, 'manual',?,?)").bind(String(cid),receiptAmount,file,now(),type,purchase.purchase_type||null,purchase.purchase_grade||null).run();let payAdmin=await paymentReviewerId(env);if(payAdmin){let q={id:ins.meta.last_row_id};await inline(env,payAdmin,`فیش جدید از ${u.first_name||cid} | ${Number(env.SUBSCRIPTION_PRICE||99000).toLocaleString('en-US')} تومان`,[[btn('تأیید','a:payok:'+q.id),btn('رد','a:payno:'+q.id)],[btn('📥 فیش‌های در انتظار','a:payments')]]);await api(env,type==='document'?'sendDocument':'sendPhoto',{chat_id:payAdmin,[type]:file})}await clearState(env,cid);return send(env,cid,'✅ فیش شما ثبت شد و پس از بررسی نتیجه اعلام می‌شود.')}
+if(st.action==='receipt_wait'&&(m.photo?.length||m.document)){if(m.document&&!/^(application\/pdf|image\/(jpeg|png))$/i.test(m.document.mime_type||''))return send(env,cid,'لطفاً تصویر فیش یا PDF ارسال کنید.');let file=m.photo?.at(-1)?.file_id||m.document?.file_id,type=m.document?.mime_type==='application/pdf'?'document':'photo';if(String(cid).startsWith('telegram:'))file='telegram:'+String(file||'');let purchase=st.payload||{};let receiptAmount=Number(purchase.amount|| (u.user_type==='teacher'?369000:99000));let ins=await env.DB.prepare("INSERT INTO payments(chat_id,amount,receipt_file_id,status,created_at,receipt_type,gateway,purchase_type,purchase_grade) VALUES(?,?,?, 'pending',?,?, 'manual',?,?)").bind(String(cid),receiptAmount,file,now(),type,purchase.purchase_type||null,purchase.purchase_grade||null).run();let payAdmin=await paymentReviewerId(env);if(payAdmin){let q={id:ins.meta.last_row_id};await inline(env,payAdmin,`فیش جدید از ${u.first_name||cid} | ${Number(env.SUBSCRIPTION_PRICE||99000).toLocaleString('en-US')} تومان`,[[btn('تأیید','a:payok:'+q.id),btn('رد','a:payno:'+q.id)],[btn('📥 فیش‌های در انتظار','a:payments')]]);await api(env,type==='document'?'sendDocument':'sendPhoto',{chat_id:payAdmin,[type]:file})}await clearState(env,cid);return send(env,cid,'✅ فیش شما ثبت شد و پس از بررسی نتیجه اعلام می‌شود.')}
 if(st.action==='admin_subject'&&await isAdmin(env,cid)&&txt){const subject=txt.trim();if(subject.length>100)return send(env,cid,'نام دسته حداکثر ۱۰۰ نویسه باشد.');const duplicate=await env.DB.prepare('SELECT subject FROM notes WHERE kind=? AND grade=? AND field=? AND lower(trim(subject))=lower(?) LIMIT 1').bind(p.kind,p.grade,p.field||'',subject).first();if(duplicate){p.subject=duplicate.subject;return adminChapterChoices(env,cid,null,p)}p.subject=subject;await state(env,cid,'admin_chapter',p);return send(env,cid,'نام فصل یا بخش را ارسال کنید:')}
-if(st.action==='admin_chapter'&&await isAdmin(env,cid)&&txt){const chapter=txt.trim();if(chapter.length>120)return send(env,cid,'نام فصل حداکثر ۱۲۰ نویسه باشد.');const duplicate=await env.DB.prepare('SELECT chapter FROM notes WHERE kind=? AND grade=? AND field=? AND subject=? AND lower(trim(chapter))=lower(?) LIMIT 1').bind(p.kind,p.grade,p.field||'',p.subject,chapter).first();if(duplicate){p.chapter=duplicate.chapter;return beginAdminFiles(env,cid,p)}p.chapter=chapter;return beginAdminFiles(env,cid,p)}if(st.action==='admin_file'&&await isAdmin(env,cid)&&m.document){if((m.document.mime_type||'').toLowerCase()!=='application/pdf'&&!/\.pdf$/i.test(m.document.file_name||''))return send(env,cid,'فقط فایل PDF ارسال کنید.');if(Number(m.document.file_size||0)>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');p.file_id=m.document.file_id;p.suggested_title=(m.document.file_name||'فایل جدید').replace(/\.pdf$/i,'');await state(env,cid,'admin_title',p);return send(env,cid,'عنوان فایل را ارسال کنید: '+p.suggested_title)}if(st.action==='admin_title'&&await isAdmin(env,cid)&&txt){if(txt.length>180)return send(env,cid,'عنوان فایل حداکثر ۱۸۰ نویسه باشد.');await env.DB.prepare('INSERT INTO notes(title,kind,grade,field,file_id,file_type,uploaded_by,created_at,subject,chapter) VALUES(?,?,?,?,?,?,?,?,?,?)').bind(txt,p.kind,p.grade,p.field||'',p.file_id,'document',String(cid),now(),p.subject||'',p.chapter||'').run();await state(env,cid,'admin_file',p);return inline(env,cid,'✅ فایل ثبت شد. PDF بعدی را ارسال کنید یا افزودن را تمام کنید.',[[btn('✅ پایان افزودن فایل‌ها','a:adddone')],[btn('↩️ افزودن به دسته دیگر','a:add:'+p.kind)]])}
+if(st.action==='admin_chapter'&&await isAdmin(env,cid)&&txt){const chapter=txt.trim();if(chapter.length>120)return send(env,cid,'نام فصل حداکثر ۱۲۰ نویسه باشد.');const duplicate=await env.DB.prepare('SELECT chapter FROM notes WHERE kind=? AND grade=? AND field=? AND subject=? AND lower(trim(chapter))=lower(?) LIMIT 1').bind(p.kind,p.grade,p.field||'',p.subject,chapter).first();if(duplicate){p.chapter=duplicate.chapter;return beginAdminFiles(env,cid,p)}p.chapter=chapter;return beginAdminFiles(env,cid,p)}if(st.action==='admin_file'&&await isAdmin(env,cid)&&m.document){if((m.document.mime_type||'').toLowerCase()!=='application/pdf'&&!/\.pdf$/i.test(m.document.file_name||''))return send(env,cid,'فقط فایل PDF ارسال کنید.');if(Number(m.document.file_size||0)>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');p.file_id=String(cid).startsWith('telegram:')?'telegram:'+m.document.file_id:m.document.file_id;p.suggested_title=(m.document.file_name||'فایل جدید').replace(/\.pdf$/i,'');await state(env,cid,'admin_title',p);return send(env,cid,'عنوان فایل را ارسال کنید: '+p.suggested_title)}if(st.action==='admin_title'&&await isAdmin(env,cid)&&txt){if(txt.length>180)return send(env,cid,'عنوان فایل حداکثر ۱۸۰ نویسه باشد.');await env.DB.prepare('INSERT INTO notes(title,kind,grade,field,file_id,file_type,uploaded_by,created_at,subject,chapter) VALUES(?,?,?,?,?,?,?,?,?,?)').bind(txt,p.kind,p.grade,p.field||'',p.file_id,'document',String(cid),now(),p.subject||'',p.chapter||'').run();await state(env,cid,'admin_file',p);return inline(env,cid,'✅ فایل ثبت شد. PDF بعدی را ارسال کنید یا افزودن را تمام کنید.',[[btn('✅ پایان افزودن فایل‌ها','a:adddone')],[btn('↩️ افزودن به دسته دیگر','a:add:'+p.kind)]])}
 if(st.action==='admin_pay_id_wait'&&await isAdmin(env,cid)&&/^\d{1,20}$/.test(txt)){await env.DB.prepare('INSERT INTO bot_settings(key,value) VALUES(\'admin_pay_id\',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(txt).run();await clearState(env,cid);return send(env,cid,'مدیر بررسی فیش ذخیره شد.')}
 if(['merge','img2pdf'].includes(st.action)&&(m.photo?.length||m.document)){
   if(!(await active(env,cid)))return requireSub(env,cid);
@@ -1166,7 +1169,7 @@ async function adminApi(req,env,url){
     if(!Number.isSafeInteger(id)||id<=0)return json({error:'شناسه فیش نامعتبر است.'},400);
     const p=await env.DB.prepare("SELECT receipt_file_id,receipt_type FROM payments WHERE id=? AND status='pending' AND COALESCE(gateway,'manual')<>'bale'").bind(id).first();
     if(!p?.receipt_file_id)return json({error:'فیشی برای این پرداخت ثبت نشده است.'},404);
-    try{const isRubika=String(p.receipt_file_id).startsWith('rubika:');const fid=isRubika?String(p.receipt_file_id).slice(7):p.receipt_file_id;const bytes=isRubika?await getRubikaFile(env,fid):await getSoroushFile(env,fid);const type=p.receipt_type==='document'?'application/pdf':(p.receipt_type==='photo'?'image/jpeg':'application/octet-stream');return new Response(bytes,{headers:{'content-type':type,'content-disposition':'inline','cache-control':'no-store'}})}catch(e){return json({error:'دریافت فیش از پیام‌رسان ناموفق بود: '+String(e).slice(0,160)},502)}
+    try{const isTelegram=String(p.receipt_file_id).startsWith('telegram:');const fid=isTelegram?String(p.receipt_file_id).slice(9):p.receipt_file_id;const bytes=isTelegram?await getTelegramFile(env,fid):await getSoroushFile(env,fid);const type=p.receipt_type==='document'?'application/pdf':(p.receipt_type==='photo'?'image/jpeg':'application/octet-stream');return new Response(bytes,{headers:{'content-type':type,'content-disposition':'inline','cache-control':'no-store'}})}catch(e){return json({error:'دریافت فیش از پیام‌رسان ناموفق بود: '+String(e).slice(0,160)},502)}
   }
   if(path==='export-questions-xlsx'&&req.method==='GET'){
     const rows=await env.DB.prepare('SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation,created_at FROM quiz_questions ORDER BY grade,subject,chapter,section,id').all();
@@ -1324,93 +1327,41 @@ async function webhook(req,env,ctx,url){
   if(got!==secret)return json({ok:false},403);
   let u;try{u=await req.json()}catch{return json({ok:false},400)}
   if(!u || (!u.message && !u.callback_query) || !Number.isSafeInteger(Number(u.update_id)))return json({ok:false,error:'ساختار update نامعتبر است.'},400);
-  if(u.callback_query){u.callback_query.__acknowledged=true;ctx.waitUntil(api(env,'answerCallbackQuery',{callback_query_id:u.callback_query.id}));}
+  if(u.callback_query){u.callback_query.__acknowledged=true;ctx.waitUntil(api(env,'answerCallbackQuery',{callback_query_id:u.callback_query.id,chat_id:cid}));}
   await enqueueWebhookUpdate(env,u);
   const chatId=String((u.callback_query?.message||u.message)?.chat?.id||'');
   if(chatId)ctx.waitUntil(drainChatQueue(env,chatId));
   return json({ok:true});
 }
-function rubikaHash53(value){let h=0xcbf29ce484222325n;for(const c of new TextEncoder().encode(String(value))){h^=BigInt(c);h=BigInt.asUintN(64,h*0x100000001b3n)}return Number(h&0x1fffffffffffffn)||1}
-function rubikaQueueId(time,identity){let t=Number(time||0);if(t>1e12)t=Math.floor(t/1000);if(t<1e9)t=Math.floor(Date.now()/1000);const tail=rubikaHash53(identity)%1000000;return t*1000000+tail}
-function normalizeRubikaUpdate(input){
-  // Rubika may deliver the Update directly or inside an envelope (data/update/payload).
-  // Walk only known envelope fields; never inspect or log message contents here.
-  const chain=[];const seen=new Set();let u=input;
-  for(let depth=0;u&&typeof u==='object'&&depth<6&&!seen.has(u);depth++){
-    seen.add(u);chain.push(u);
-    const next=u.update||u.data?.update||u.data||u.payload||u.event||u.body;
-    if(!next||typeof next!=='object'||next===u)break;
-    u=next;
-  }
-  const root=chain[0]||{};let msg=null,owner=root;
-  for(const node of chain){
-    const candidate=node.new_message||node.updated_message||node.inline_message||node.message;
-    if(candidate&&typeof candidate==='object'){msg=candidate;owner=node;break;}
-  }
-  if(!msg){
-    const started=chain.find(x=>String(x.type||'').toLowerCase()==='startedbot');
-    if(started){owner=started;msg={chat_id:started.chat_id||started.chat?.chat_id,sender_id:started.sender_id,message_id:started.message_id,time:started.time,text:'/start'};}
-  }
-  if(!msg)return null;
-  const inheritedChat=chain.map(x=>x.chat_id||x.chat?.chat_id||x.chat?.id).find(Boolean);
-  const rawChat=String(msg.chat_id||msg.chat?.chat_id||msg.chat?.id||inheritedChat||'');
-  if(!rawChat)return null;
-  const kind=String(owner.type||root.type||'').toLowerCase();
-  if(kind==='stoppedbot'||kind==='removedmessage')return null;
-  const cid='rubika:'+rawChat;
-  const sender=String(msg.sender_id||msg.chat?.user_id||msg.chat?.sender_id||owner.sender_id||root.sender_id||'');
-  const aux=msg.aux_data||owner.aux_data||root.aux_data||{};
-  const eventData=owner.event_data||root.event_data||{};
-  const button=String(aux.button_id||eventData.button_id||'');
-  const file=msg.file||msg.document||null;
-  const fid=file?.file_id;
-  const fname=String(file?.file_name||file?.name||'');
-  const mime=String(file?.mime_type||(/\.pdf$/i.test(fname)?'application/pdf':/\.png$/i.test(fname)?'image/png':/\.(jpe?g)$/i.test(fname)?'image/jpeg':'application/octet-stream'));
-  const messageId=String(msg.message_id||owner.message_id||root.message_id||'');
-  const textValue=typeof msg.text==='string'?msg.text:(typeof msg.message==='string'?msg.message:'');
-  const base={message_id:messageId,chat:{id:cid},from:{id:sender,first_name:String(msg.chat?.first_name||owner.chat?.first_name||root.chat?.first_name||msg.sender_name||''),username:String(msg.chat?.username||owner.chat?.username||root.chat?.username||'')},text:textValue};
-  if(fid){base.document={file_id:String(fid),file_name:fname,mime_type:mime};if(/^image\//i.test(mime))base.photo=[{file_id:String(fid)}];}
-  const time=msg.time||owner.time||root.time;
-  const identity=JSON.stringify([rawChat,messageId,sender,button,base.text,fid||'',kind]);
-  const updateId=rubikaQueueId(time,identity);
-  if(button)return {update_id:updateId,callback_query:{id:String(messageId||updateId),data:button,message:{message_id:messageId,chat:{id:cid}},__acknowledged:true}};
-  const startId=String(aux.start_id||'');
-  if(kind==='startedbot')base.text='/start';
-  if(startId)base.text=`/start ref_${startId.replace(/^ref_/,'')}`;
-  if(!base.text&&!base.document)return null;
-  return {update_id:updateId,message:base};
+async function telegramWebhook(req,env,ctx,url){
+  const secret=String(env.TELEGRAM_WEBHOOK_SECRET||'');
+  if(!/^[A-Za-z0-9_-]{24,128}$/.test(secret))return json({ok:false,error:'TELEGRAM_WEBHOOK_SECRET باید حداقل ۲۴ نویسه معتبر باشد.'},503);
+  const supplied=req.headers.get('X-Telegram-Bot-Api-Secret-Token')||'';
+  if(url.pathname!==`/telegram-webhook/${secret}`||supplied!==secret)return json({ok:false},403);
+  if(!env.TELEGRAM_BOT_TOKEN)return json({ok:false,error:'TELEGRAM_BOT_TOKEN تنظیم نشده است.'},503);
+  let u;try{u=await req.json()}catch{return json({ok:false},400)}
+  if(!u||(!u.message&&!u.callback_query)||!Number.isSafeInteger(Number(u.update_id)))return json({ok:false,error:'ساختار update نامعتبر است.'},400);
+  const rawChat=(u.callback_query?.message||u.message)?.chat?.id;
+  if(rawChat===undefined||rawChat===null)return json({ok:true,ignored:true});
+  const cid='telegram:'+String(rawChat);
+  u.update_id=4000000000000000+Number(u.update_id);
+  if(u.message)u.message.chat.id=cid;
+  if(u.callback_query?.message)u.callback_query.message.chat.id=cid;
+  if(u.callback_query){u.callback_query.__acknowledged=true;ctx.waitUntil(api(env,'answerCallbackQuery',{callback_query_id:u.callback_query.id,chat_id:cid}));}
+  await enqueueWebhookUpdate(env,u);
+  ctx.waitUntil(drainChatQueue(env,cid));
+  return json({ok:true});
 }
-async function enqueueRubikaUpdate(env,u){
-  const m=u.callback_query?.message||u.message;const cid=m?.chat?.id;if(!cid)return false;
-  await env.DB.prepare("INSERT OR IGNORE INTO incoming_updates(update_id,chat_id,payload,status,lease_until,created_at) VALUES(?,?,?,'pending',0,?)").bind(Number(u.update_id),String(cid),JSON.stringify(u),now()).run();return true;
-}
-async function rubikaWebhook(req,env,ctx,url){
-  const secret=String(env.RUBIKA_WEBHOOK_SECRET||'');if(!/^[A-Za-z0-9_-]{24,128}$/.test(secret))return json({ok:false,error:'RUBIKA_WEBHOOK_SECRET باید حداقل ۲۴ نویسه باشد.'},503);
-  if(url.pathname.split('/')[2]!==secret)return json({ok:false},403);if(!env.RUBIKA_BOT_TOKEN)return json({ok:false,error:'RUBIKA_BOT_TOKEN تنظیم نشده است.'},503);
-  const raw=await req.text();if(raw.length>256*1024)return json({ok:false,error:'payload too large'},413);let body;try{body=JSON.parse(raw)}catch{return json({ok:false},400)}
-  const incoming=Array.isArray(body?.updates)?body.updates:(Array.isArray(body?.data?.updates)?body.data.updates:[body]);
-  let accepted=0;const chats=new Set();
-  for(const item of incoming){const normalized=normalizeRubikaUpdate(item);if(!normalized)continue;await enqueueRubikaUpdate(env,normalized);const cid=String((normalized.callback_query?.message||normalized.message)?.chat?.id||'');if(cid)chats.add(cid);accepted++;}
-  for(const cid of chats)ctx.waitUntil(drainChatQueue(env,cid));
-  if(!accepted){const keys=body&&typeof body==='object'?Object.keys(body).slice(0,20).join(','):'non-object';log(env,null,'rubika_update_unrecognized',`keys=${keys}; type=${String(body?.type||'')}`,'warning');}
-  return json({ok:true,accepted,ignored:accepted===0});
-}
-async function setupRubika(req,env,url){
-  const key=req.headers.get('X-Admin-Key')||url.searchParams.get('key');if(!env.ADMIN_DASHBOARD_KEY||key!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
-  if(!env.RUBIKA_BOT_TOKEN)return json({error:'ابتدا RUBIKA_BOT_TOKEN را به‌صورت Secret تنظیم کنید.'},400);
-  const secret=String(env.RUBIKA_WEBHOOK_SECRET||'');if(!/^[A-Za-z0-9_-]{24,128}$/.test(secret))return json({error:'RUBIKA_WEBHOOK_SECRET باید حداقل ۲۴ نویسه معتبر داشته باشد.'},400);
-  const hook=`${url.origin}/rubika-webhook/${secret}`;
-  const a=await rubikaRequest(env,'updateBotEndpoints',{url:hook,type:'ReceiveUpdate'});
-  const b=await rubikaRequest(env,'updateBotEndpoints',{url:hook,type:'ReceiveInlineMessage'});
-  const ok=a.ok&&b.ok;await env.DB.prepare(UPSERT_SETTING).bind('rubika_webhook_active',ok?'1':'0').run();
-  if(ok)await env.DB.prepare(UPSERT_SETTING).bind('rubika_poll_offset','').run();
-  return json({ok,mode:ok?'webhook':'polling fallback',webhook_url:hook.replace(secret,'***'),receive_update:a,receive_inline_message:b});
-}
-async function pollRubika(env){
-  if(!env.RUBIKA_BOT_TOKEN)return;const activeHook=await env.DB.prepare("SELECT value FROM bot_settings WHERE key='rubika_webhook_active'").first();if(activeHook?.value==='1')return;
-  const lock=await env.DB.prepare("INSERT INTO bot_settings(key,value) VALUES('rubika_poll_lock',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(bot_settings.value AS INTEGER)<?").bind(String(Date.now()+25000),Date.now()).run();if(!(lock.meta?.changes>0))return;
-  try{const off=await env.DB.prepare("SELECT value FROM bot_settings WHERE key='rubika_poll_offset'").first();const args={limit:50};if(off?.value)args.offset_id=off.value;const r=await rubikaRequest(env,'getUpdates',args);if(!r.ok)return;const data=r.result||{};for(const item of data.updates||[]){const n=normalizeRubikaUpdate(item);if(n)await enqueueRubikaUpdate(env,n)}if(data.next_offset_id)await env.DB.prepare(UPSERT_SETTING).bind('rubika_poll_offset',String(data.next_offset_id)).run();await drainPendingChats(env);
-  }finally{await env.DB.prepare("UPDATE bot_settings SET value='0' WHERE key='rubika_poll_lock'").run()}
+async function setupTelegram(req,env,url){
+  const key=req.headers.get('X-Admin-Key')||url.searchParams.get('key');
+  if(!env.ADMIN_DASHBOARD_KEY||key!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
+  if(!env.TELEGRAM_BOT_TOKEN)return json({error:'ابتدا TELEGRAM_BOT_TOKEN را به‌صورت Secret تنظیم کنید.'},400);
+  const secret=String(env.TELEGRAM_WEBHOOK_SECRET||'');
+  if(!/^[A-Za-z0-9_-]{24,128}$/.test(secret))return json({error:'TELEGRAM_WEBHOOK_SECRET باید حداقل ۲۴ نویسه معتبر باشد.'},400);
+  const hook=`${url.origin}/telegram-webhook/${secret}`;
+  const r=await telegramRequest(env,'setWebhook',{url:hook,secret_token:secret,allowed_updates:['message','callback_query'],drop_pending_updates:false});
+  await env.DB.prepare(UPSERT_SETTING).bind('telegram_webhook_active',r.ok?'1':'0').run();
+  return json({ok:!!r.ok,mode:r.ok?'webhook':'failed',webhook_url:hook.replace(secret,'***'),result:r});
 }
 export default {
   async fetch(req,env0,ctx){
@@ -1420,15 +1371,15 @@ export default {
     if(url.pathname==='/admin')return env.ASSETS.fetch(new Request(new URL('/index.html',url.origin),req));
     if(url.pathname==='/setup')return setup(req,env,url);
     if(url.pathname==='/setup-bale')return setupBale(req,env,url);
-    if(url.pathname==='/setup-rubika')return setupRubika(req,env,url);
+    if(url.pathname==='/setup-telegram')return setupTelegram(req,env,url);
     if(req.method==='POST'&&url.pathname.startsWith('/bale-webhook/'))return baleUpdate(req,env,url);
-    if(req.method==='POST'&&url.pathname.startsWith('/rubika-webhook/'))return rubikaWebhook(req,env,ctx,url);
+    if(req.method==='POST'&&url.pathname.startsWith('/telegram-webhook/'))return telegramWebhook(req,env,ctx,url);
     if(req.method==='POST'&&(url.pathname==='/webhook'||url.pathname.startsWith('/webhook/')))return webhook(req,env,ctx,url);
     return json({error:'not found'},404)
   },
   async scheduled(event,env0,ctx){
     const env={...env0,__ctx:ctx,__calls:0};
-    ctx.waitUntil((async()=>{try{await drainPendingChats(env)}catch(e){await log(env,null,'queue_error',String(e),'error')}try{await poll(env)}catch(e){await log(env,null,'poll_error',String(e),'error')}try{await pollRubika(env)}catch(e){await log(env,null,'rubika_poll_error',String(e),'error')}try{await tick(env)}catch(e){await log(env,null,'tick_error',String(e),'error')}})());
+    ctx.waitUntil((async()=>{try{await drainPendingChats(env)}catch(e){await log(env,null,'queue_error',String(e),'error')}try{await poll(env)}catch(e){await log(env,null,'poll_error',String(e),'error')}try{await tick(env)}catch(e){await log(env,null,'tick_error',String(e),'error')}})());
   }
 };
  
