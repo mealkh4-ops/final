@@ -3,7 +3,12 @@ import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 const TEHRAN='Asia/Tehran';
 const GRADES=['هفتم','هشتم','نهم'];
-const sortChapters=items=>items.sort((a,b)=>{const norm=v=>String(v).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d));return norm(a).localeCompare(norm(b),'fa',{numeric:true,sensitivity:'base'});});
+const sortChapters=items=>items.sort((a,b)=>{
+ const ordinal={'اول':1,'نخست':1,'یکم':1,'دوم':2,'سوم':3,'چهارم':4,'پنجم':5,'ششم':6,'هفتم':7,'هشتم':8,'نهم':9,'دهم':10,'یازدهم':11,'دوازدهم':12,'سیزدهم':13,'چهاردهم':14,'پانزدهم':15,'شانزدهم':16,'هفدهم':17,'هجدهم':18,'نوزدهم':19,'بیستم':20};
+ const norm=v=>String(v).replace(/[ي]/g,'ی').replace(/[ك]/g,'ک').replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[\u064B-\u065F\u0670]/g,'').trim();
+ const rank=v=>{const t=norm(v);const m=t.match(/(?:^|\s)درس\s*([\u0600-\u06FF]+)/);if(m&&ordinal[m[1]])return ordinal[m[1]];const n=t.match(/(?:درس|فصل)\s*([0-9]+)/);return n?Number(n[1]):null;};
+ const ra=rank(a),rb=rank(b);if(ra!==null&&rb!==null&&ra!==rb)return ra-rb;if(ra!==null&&rb===null)return -1;if(ra===null&&rb!==null)return 1;return norm(a).localeCompare(norm(b),'fa',{numeric:true,sensitivity:'base'});
+});
 const now=()=>new Date().toISOString();
 const faDate=d=>new Intl.DateTimeFormat('en-CA',{timeZone:TEHRAN,year:'numeric',month:'2-digit',day:'2-digit'}).format(d);
 const faDateTime=d=>new Intl.DateTimeFormat('fa-IR-u-ca-persian',{timeZone:TEHRAN,weekday:'long',year:'numeric',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(d));
