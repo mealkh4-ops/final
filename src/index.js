@@ -239,6 +239,7 @@ async function baleApi(env,method,params={}){
 }
 async function deleteUserData(env,cid){
   const id=String(cid);
+    await ensureExamSchema(env);
   await env.DB.batch([
     env.DB.prepare('DELETE FROM withdrawals WHERE chat_id=?').bind(id),
     env.DB.prepare('DELETE FROM payments WHERE chat_id=?').bind(id),
@@ -246,6 +247,7 @@ async function deleteUserData(env,cid){
     env.DB.prepare('DELETE FROM grade_subscriptions WHERE chat_id=?').bind(id),
     env.DB.prepare('DELETE FROM daily_exam_usage WHERE chat_id=?').bind(id),
     env.DB.prepare('DELETE FROM exam_question_history WHERE chat_id=?').bind(id),
+    env.DB.prepare('DELETE FROM exam_history_v2 WHERE chat_id=?').bind(id),
     env.DB.prepare('DELETE FROM user_state WHERE chat_id=?').bind(id),
     env.DB.prepare('DELETE FROM daily_sends WHERE chat_id=?').bind(id),
     env.DB.prepare('DELETE FROM incoming_updates WHERE chat_id=?').bind(id),
@@ -363,31 +365,112 @@ async function revenuePanel(env,cid,mid){
   const buttons=[[btn('💸 درخواست تسویه','m:withdraw')],[btn('🔄 به‌روزرسانی اعتبار','m:invite')],[btn('🏠 منوی اصلی','m:home')]];
   return mid?edit(env,cid,mid,text,buttons):inline(env,cid,text,buttons);
 }
+// ───── فهرست فشرده بانک سؤال ─────
+// برای هر «پایه/درس» فقط یک ردیف ذخیره می‌شود (فصل، بخش، سطح و شناسه سؤال‌ها)،
+// تا مراحل ساخت آزمون مجبور به خواندن خود بانک نباشند.
+// با هر افزودن/ویرایش/حذف سؤال، تریگرها فهرست را باطل می‌کنند و در اولین استفاده بعدی دوباره ساخته می‌شود.
+const EXAM_SCHEMA=[
+  "CREATE TABLE IF NOT EXISTS quiz_catalog (grade TEXT NOT NULL, subject TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(grade, subject))",
+  "CREATE TABLE IF NOT EXISTS quiz_catalog_state (id INTEGER PRIMARY KEY, built_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS exam_history_v2 (chat_id TEXT PRIMARY KEY, ids TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE TRIGGER IF NOT EXISTS quiz_catalog_dirty_insert AFTER INSERT ON quiz_questions BEGIN DELETE FROM quiz_catalog_state WHERE id=1; END",
+  "CREATE TRIGGER IF NOT EXISTS quiz_catalog_dirty_update AFTER UPDATE ON quiz_questions BEGIN DELETE FROM quiz_catalog_state WHERE id=1; END",
+  "CREATE TRIGGER IF NOT EXISTS quiz_catalog_dirty_delete AFTER DELETE ON quiz_questions BEGIN DELETE FROM quiz_catalog_state WHERE id=1; END",
+];
+let examSchemaReady=false;
+async function ensureExamSchema(env){
+  if(examSchemaReady)return;
+  await env.DB.batch(EXAM_SCHEMA.map(q=>env.DB.prepare(q)));
+  examSchemaReady=true;
+}
+const sqlClean=c=>`TRIM(REPLACE(REPLACE(REPLACE(COALESCE(${c},''),char(13),' '),char(10),' '),'  ',' '))`;
+// کل ساخت داخل SQL انجام می‌شود تا CPU خود Worker (محدود در پلن رایگان) مصرف نشود.
+async function rebuildExamCatalog(env){
+  const same=['question','option1','option2','option3','option4'].map(sqlClean).join(',');
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM quiz_catalog'),
+    env.DB.prepare(`INSERT INTO quiz_catalog(grade,subject,data)
+      SELECT g,s,json_group_array(json_object('c',c,'s',sec,'d',d,'q',json(q))) FROM (
+        SELECT g,s,c,sec,d,json_group_array(json_array(id,canon)) AS q FROM (
+          SELECT id,TRIM(grade) AS g,TRIM(subject) AS s,TRIM(chapter) AS c,TRIM(COALESCE(section,'')) AS sec,difficulty AS d,
+            MIN(id) OVER (PARTITION BY TRIM(grade),TRIM(subject),${same}) AS canon
+          FROM quiz_questions
+        ) GROUP BY g,s,c,sec,d
+      ) GROUP BY g,s`),
+    env.DB.prepare('INSERT OR REPLACE INTO quiz_catalog_state(id,built_at) VALUES(1,?)').bind(now()),
+    env.DB.prepare(UPSERT_SETTING).bind('quiz_catalog_built_at',String(Date.now()))
+  ]);
+}
+async function ensureExamCatalog(env){
+  await ensureExamSchema(env);
+  if(await env.DB.prepare('SELECT id FROM quiz_catalog_state WHERE id=1').first())return;
+  // هنگام حذف‌های پشت‌سرهم، فهرست قبلی تا ۱۰ دقیقه استفاده می‌شود تا بانک مدام از نو خوانده نشود.
+  const built=await env.DB.prepare("SELECT value FROM bot_settings WHERE key='quiz_catalog_built_at'").first();
+  if(Date.now()-Number(built?.value||0)<600000)return;
+  await rebuildExamCatalog(env);
+}
+async function forceExamCatalogRefresh(env){
+  await ensureExamSchema(env);
+  await env.DB.batch([env.DB.prepare('DELETE FROM quiz_catalog_state'),env.DB.prepare("DELETE FROM bot_settings WHERE key='quiz_catalog_built_at'")]);
+}
+async function examGroups(env,grade,subject){
+  const g=String(grade??'').trim(),s=String(subject??'').trim();
+  if(!g||!s)return [];
+  await ensureExamCatalog(env);
+  const row=await env.DB.prepare('SELECT data FROM quiz_catalog WHERE grade=? AND subject=?').bind(g,s).first();
+  return row?JSON.parse(row.data).map(x=>({chapter:x.c,section:x.s,difficulty:x.d,q:x.q})):[];
+}
+// شناسه سؤال‌های غیرتکراری محدوده انتخابی (بدون خواندن متن سؤال‌ها).
+function examPool(groups,p,difficulty){
+  const seen=new Set(),out=[];
+  for(const group of filterExamRange(groups,p)){
+    if(difficulty&&group.difficulty!==difficulty)continue;
+    for(const [id,canon] of group.q){if(seen.has(canon))continue;seen.add(canon);out.push({id,canon});}
+  }
+  return out;
+}
+async function examCatalogAll(env){
+  await ensureExamCatalog(env);
+  const r=await env.DB.prepare('SELECT grade,subject,data FROM quiz_catalog').all();
+  return (r.results||[]).flatMap(row=>JSON.parse(row.data).map(x=>({grade:row.grade,subject:row.subject,chapter:x.c,section:x.s,difficulty:x.d,q:x.q})));
+}
+async function examHistory(env,cid){
+  const row=await env.DB.prepare('SELECT ids FROM exam_history_v2 WHERE chat_id=?').bind(String(cid)).first();
+  if(row)return JSON.parse(row.ids);
+  // انتقال تاریخچه قدیمی؛ فقط تا اولین آزمون جدید هر کاربر اجرا می‌شود.
+  const old=await env.DB.prepare('SELECT question_id FROM exam_question_history WHERE chat_id=? ORDER BY used_at DESC LIMIT 500').bind(String(cid)).all();
+  return (old.results||[]).map(x=>Number(x.question_id));
+}
 async function examDistinct(env,field,filters={}){
-  const allowed=['grade','subject','chapter','section'];if(!allowed.includes(field))throw Error('فیلتر نامعتبر است.');
-  const clauses=[],values=[];for(const f of allowed){if(f===field)break;
-    // بازه فصل (chapter_range) نیز باید روی فهرست بخش‌ها اعمال شود؛ مقایسه پس از TRIM انجام می‌شود.
-    if(f==='chapter'&&Array.isArray(filters.chapter_range)&&filters.chapter_range.length){clauses.push(`TRIM(chapter) IN (${filters.chapter_range.map(()=>'?').join(',')})`);values.push(...filters.chapter_range.map(examKey));continue}
-    const v=examKey(filters[f]);if(v){clauses.push(`TRIM(${f})=?`);values.push(v)}}
-  const sql=`SELECT DISTINCT TRIM(${field}) AS value FROM quiz_questions ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY TRIM(${field})`;
-  const r=await env.DB.prepare(sql).bind(...values).all();const list=(r.results||[]).map(x=>String(x.value??'')).filter(Boolean);
-  // فصل‌ها باید مرتب‌سازی طبیعی شوند (فصل ۲ قبل از فصل ۱۰)، نه ترتیب بایتی SQLite.
-  return field==='chapter'?sortChapters(list):list;
+  if(field==='chapter'){
+    const groups=await examGroups(env,filters.grade,filters.subject);
+    return sortChapters([...new Set(groups.map(x=>x.chapter).filter(Boolean))]);
+  }
+  await ensureExamCatalog(env);
+  if(field==='grade'){
+    const r=await env.DB.prepare('SELECT DISTINCT grade AS value FROM quiz_catalog ORDER BY grade').all();
+    return (r.results||[]).map(x=>x.value).filter(Boolean);
+  }
+  if(field==='subject'){
+    const r=await env.DB.prepare('SELECT subject AS value FROM quiz_catalog WHERE grade=? ORDER BY subject').bind(String(filters.grade??'').trim()).all();
+    return (r.results||[]).map(x=>x.value).filter(Boolean);
+  }
+  throw Error('فیلتر نامعتبر است.');
 }
 // سؤال‌های تکراری بانک (مثلاً بارگذاری دوباره یک فایل) نباید دوبار در یک آزمون بیایند.
 function uniqueQuestions(rows){const seen=new Set(),out=[];for(const q of rows){const key=[q.question,q.option1,q.option2,q.option3,q.option4].map(x=>String(x||'').replace(/\s+/g,' ').trim()).join('\u0001');if(seen.has(key))continue;seen.add(key);out.push(q)}return out}
 // یکسان‌سازی متن‌های اکسل؛ فاصله انتهایی، نیم‌فاصله و تفاوت حروف عربی/فارسی
 // نباید باعث شود گزینه‌ای که کاربر انتخاب کرده در مرحله ساخت محدوده پیدا نشود.
 function examKey(value){return String(value??'').normalize('NFKC').replace(/[يى]/g,'ی').replace(/ك/g,'ک').replace(/[\u0640]/g,'').replace(/[\u200c\u200f\ufeff]/g,' ').replace(/\s+/g,' ').trim();}
-// فقط محدوده همان پایه و درس خوانده می‌شود؛ نسخه قبلی کل بانک سؤال را GROUP BY می‌کرد.
-// ایندکس idx_quiz_questions_scope با grade و subject شروع می‌شود و این Query را محدود می‌کند.
+// ترتیب بخش‌ها بر اساس کوچک‌ترین شناسه سؤال هر بخش حفظ می‌شود.
 async function examScopePairs(env,p){
- const g=String(p.grade??'').trim(),s=String(p.subject??'').trim();
- if(!g||!s)return [];
- const r=await env.DB.prepare("SELECT chapter,COALESCE(section,'') AS section,MIN(id) AS first_id FROM quiz_questions WHERE grade=? AND subject=? GROUP BY chapter,COALESCE(section,'') ORDER BY first_id").bind(g,s).all();
- return (r.results||[])
-  .map(x=>({chapter:String(x.chapter??''),section:String(x.section??''),first_id:Number(x.first_id||0)}))
-  .filter(x=>x.chapter);
+ const map=new Map();
+ for(const x of await examGroups(env,p.grade,p.subject)){
+  if(!x.chapter)continue;
+  const key=x.chapter+'\u0001'+x.section,first=Math.min(...x.q.map(a=>a[0])),item=map.get(key);
+  if(!item)map.set(key,{chapter:x.chapter,section:x.section,first_id:first});else item.first_id=Math.min(item.first_id,first);
+ }
+ return [...map.values()].sort((a,b)=>a.first_id-b.first_id);
 }
 async function examSections(env,p,chapter){
  const rows=await examScopePairs(env,p),seen=new Set(),out=[];
@@ -405,20 +488,6 @@ async function examRangePairs(env,p){
   throw Error(`محدوده انتخاب‌شده در بانک سؤال پیدا نشد. شروع: «${p.chapter_start||'—'} / ${p.section_start||'—'}»؛ پایان: «${p.chapter_end||'—'} / ${p.section_end||'—'}». پایه/درس: «${p.grade||'—'} / ${p.subject||'—'}». فصل‌های ثبت‌شده برای این درس: ${chaptersFound}.`);
  }
  return pairs.slice(start,end+1);
-}
-// برای محدوده‌های طولانی، به جای ORهای متعدد، ابتدا فقط فصل‌های لازم را با IN محدود می‌کنیم.
-// تطبیق دقیق جفت فصل/بخش پس از دریافت ردیف‌های همین فصل‌ها انجام می‌شود تا نرمال‌سازی فارسی حفظ شود.
-function addExamPairFilter(where,args,pairs){
- if(!Array.isArray(pairs))return;
- if(!pairs.length){where.push('1=0');return;}
- const chapters=[...new Set(pairs.map(x=>String(x.chapter??'').trim()).filter(Boolean))];
- if(!chapters.length){where.push('1=0');return;}
- where.push(`chapter IN (${chapters.map(()=>'?').join(',')})`);args.push(...chapters);
-}
-function addExamChapterFilter(where,args,chapters){
- const list=[...new Set((chapters||[]).map(x=>String(x??'').trim()).filter(Boolean))];
- if(!list.length){where.push('1=0');return;}
- where.push(`chapter IN (${list.map(()=>'?').join(',')})`);args.push(...list);
 }
 function filterExamRange(rows,p){
  if(Array.isArray(p.range_pairs)&&p.range_pairs.length){
@@ -440,19 +509,16 @@ async function examStart(env,cid,mid,teacherFormat=''){
   const initial=teacherFormat?{output_format:teacherFormat}:{};const u=await user(env,cid);const hasSub=await active(env,cid);const remaining=hasSub?2:await examTrialRemaining(env,cid);if(!hasSub&&remaining<=0)return requireSub(env,cid,mid);if(u?.user_type==='student'){const grades=[];for(const g of GRADES)if(await gradeActive(env,cid,g))grades.push(g);if(!grades.length&&remaining>0&&GRADES.includes(u.grade))grades.push(u.grade);if(!grades.length)return requireSub(env,cid,mid);if(grades.length>1)return examShow(env,cid,mid,'🧪 ساخت آزمون\n\nپایه موردنظر را انتخاب کنید:','grade',grades.map(value=>({value,label:value})),initial);const grade=grades[0],subjects=await examDistinct(env,'subject',{grade});return examShow(env,cid,mid,`🧪 ساخت آزمون پایه ${grade}\n\nدرس موردنظر را انتخاب کنید:`,'subject',subjects.map(value=>({value,label:value})),{...initial,grade});}const grades=await examDistinct(env,'grade');return examShow(env,cid,mid,'🧪 ساخت آزمون همیار\n\nپایه تحصیلی را انتخاب کنید:','grade',grades.map(value=>({value,label:value})),initial);}
 async function examGenerateForStudent(env,cid,p,count,duration,flowMessageId=null){
   count=Number(count);duration=Number(duration);if(!Number.isInteger(count)||count<1||count>20)throw Error('تعداد سؤال باید بین ۱ تا ۲۰ باشد.');const u=await user(env,cid);const isTeacher=u?.user_type==='teacher';const printMode=isTeacher&&p.output_format==='print';if(!printMode&&(!Number.isInteger(duration)||duration<0||duration>300))throw Error('زمان آزمون معتبر نیست.');
-  const fields=['grade','subject','difficulty'],clauses=[],values=[];for(const f of fields){const v=String(p[f]||'').trim();if(v){clauses.push(`${f}=?`);values.push(v)}}
-  if(!clauses.some(x=>x.startsWith('grade='))||!clauses.some(x=>x.startsWith('subject=')))throw Error('محدوده آزمون ناقص است.');
-  if(Array.isArray(p.range_pairs))addExamPairFilter(clauses,values,p.range_pairs);
-  else if(Array.isArray(p.chapter_range)&&p.chapter_range.length)addExamChapterFilter(clauses,values,p.chapter_range);
-  else if(p.chapter)addExamChapterFilter(clauses,values,[p.chapter]);
-  // فقط ردیف‌های فصل‌های انتخاب‌شده از D1 خوانده می‌شوند؛ نه تمام سؤال‌های پایه و درس.
-  const result=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE ${clauses.join(' AND ')}`).bind(...values).all();
-  const candidateRows=filterExamRange(result.results||[],p);
-  const pool=uniqueQuestions(candidateRows);
+  if(!String(p.grade||'').trim()||!String(p.subject||'').trim())throw Error('محدوده آزمون ناقص است.');
+  const pool=examPool(await examGroups(env,p.grade,p.subject),p,p.difficulty);
   if(pool.length<count){await deleteChatMessage(env,cid,flowMessageId);const opts=[...new Set([Math.min(5,pool.length),Math.min(10,pool.length),Math.min(15,pool.length),Math.min(20,pool.length)])].filter(n=>n>0);await examShow(env,cid,null,`در این بازه فقط ${pool.length} سؤال موجود است؛ تعداد دیگری انتخاب کنید:`,'count',opts.map(n=>({value:n,label:`${n} سؤال`})),{...p,available:pool.length,duration_minutes:duration});return;}
   const isTrial=!printMode&&!(await active(env,cid));let trialClaimed=false;const date=faDate(new Date());const quota=await env.DB.prepare("INSERT INTO daily_exam_usage(chat_id,usage_date,exam_count) VALUES(?,?,1) ON CONFLICT(chat_id,usage_date) DO UPDATE SET exam_count=exam_count+1 WHERE exam_count<10").bind(String(cid),date).run();if(!(quota.meta?.changes>0)){const used=await env.DB.prepare('SELECT exam_count FROM daily_exam_usage WHERE chat_id=? AND usage_date=?').bind(String(cid),date).first();throw Error(`سهمیه روزانه شما تکمیل شده است (${Number(used?.exam_count||10)} از ۱۰ آزمون). فردا دوباره تلاش کنید.`)}if(isTrial){trialClaimed=await claimExamTrial(env,cid);if(!trialClaimed){await env.DB.prepare('UPDATE daily_exam_usage SET exam_count=MAX(0,exam_count-1) WHERE chat_id=? AND usage_date=?').bind(String(cid),date).run();throw Error('سهمیه دو آزمون آزمایشی شما به پایان رسیده است. برای ساخت آزمون بیشتر، اشتراک تهیه کنید.')}}
   try{
-    const history=await env.DB.prepare('SELECT question_id FROM exam_question_history WHERE chat_id=? ORDER BY used_at DESC LIMIT 500').bind(String(cid)).all();const used=new Set((history.results||[]).map(x=>Number(x.question_id)));const fresh=pool.filter(q=>!used.has(Number(q.id)));const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];}return a;};shuffle(fresh);const fallback=shuffle(pool.filter(q=>used.has(Number(q.id))));const chosen=fresh.slice(0,count);if(chosen.length<count)chosen.push(...fallback.slice(0,count-chosen.length));if(chosen.length!==count)throw Error(`تعداد نهایی سؤال‌ها دقیق نیست: ${chosen.length} از ${count}`);
+    const history=await examHistory(env,cid);const used=new Set(history);const isUsed=q=>used.has(q.id)||used.has(q.canon);const fresh=pool.filter(q=>!isUsed(q));const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];}return a;};shuffle(fresh);const fallback=shuffle(pool.filter(isUsed));const picked=fresh.slice(0,count);if(picked.length<count)picked.push(...fallback.slice(0,count-picked.length));
+    // تنها خواندن از بانک سؤال: همان سؤال‌های انتخاب‌شده (حداکثر ۲۰ ردیف).
+    const found=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE id IN (${picked.map(()=>'?').join(',')})`).bind(...picked.map(q=>q.id)).all();
+    const byId=new Map((found.results||[]).map(q=>[Number(q.id),q]));const chosen=picked.map(q=>byId.get(q.id)).filter(Boolean);
+    if(chosen.length!==count){await forceExamCatalogRefresh(env);throw Error('بانک سؤال همین حالا به‌روزرسانی شد؛ لطفاً دوباره آزمون بسازید.');}
     // meta فقط فیلدهای لازم صفحه را دارد؛ قبلاً کل state ربات (از جمله فهرست دکمه‌ها: options) داخل فایل HTML ریخته می‌شد.
     const rangeList=Array.isArray(p.chapter_range)?p.chapter_range:[],chapterLabel=p.chapter_start?`${p.chapter_start} / ${p.section_start||'ابتدا'} تا ${p.chapter_end} / ${p.section_end||'انتها'}`:(rangeList.length>1?`${rangeList[0]} تا ${rangeList.at(-1)}`:(rangeList[0]||p.chapter||''));
     const meta={grade:p.grade||'',subject:p.subject||'',chapter:chapterLabel,section:p.section||'',difficulty:p.difficulty||'',chapter_range:rangeList,duration_minutes:duration,chat_id:String(cid)};
@@ -460,7 +526,7 @@ async function examGenerateForStudent(env,cid,p,count,duration,flowMessageId=nul
     // پس از ارسال موفق فایل(ها)، پیام انتخاب مرحله آخر حذف می‌شود تا گفت‌وگو خلوت بماند.
     await deleteChatMessage(env,cid,flowMessageId);
     // تاریخچه فقط پس از ارسال موفق ثبت می‌شود (قبلاً اگر ارسال فایل شکست می‌خورد، سؤال‌هایی که دانش‌آموز هرگز دریافت نکرده بود «مصرف‌شده» حساب می‌شدند) و به‌صورت یک batch انجام می‌شود تا سقف تعداد کوئری D1 پر نشود.
-    try{const usedAt=now(),stmts=chosen.map(q=>env.DB.prepare('INSERT OR REPLACE INTO exam_question_history(chat_id,question_id,used_at) VALUES(?,?,?)').bind(String(cid),Number(q.id),usedAt));stmts.push(env.DB.prepare('DELETE FROM exam_question_history WHERE chat_id=? AND rowid NOT IN (SELECT rowid FROM exam_question_history WHERE chat_id=? ORDER BY used_at DESC LIMIT 500)').bind(String(cid),String(cid)));await env.DB.batch(stmts)}catch(historyError){await log(env,cid,'exam_history_error',String(historyError),'error')}
+    try{const ids=chosen.map(q=>Number(q.id)),fresh500=[...new Set([...ids,...history])].slice(0,500);await env.DB.prepare('INSERT INTO exam_history_v2(chat_id,ids,updated_at) VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET ids=excluded.ids,updated_at=excluded.updated_at').bind(String(cid),JSON.stringify(fresh500),now()).run()}catch(historyError){await log(env,cid,'exam_history_error',String(historyError),'error')}
     await log(env,cid,'student_exam_sent',`grade=${p.grade}; subject=${p.subject}; count=${chosen.length}; requested=${count}; duration=${duration}; teacher=${u?.user_type==='teacher'}; trial=${isTrial}`);await clearState(env,cid);
   }catch(e){await env.DB.prepare('UPDATE daily_exam_usage SET exam_count=MAX(0,exam_count-1) WHERE chat_id=? AND usage_date=?').bind(String(cid),date).run();if(trialClaimed)await releaseExamTrial(env,cid);throw e;}
 }
@@ -482,25 +548,15 @@ async function handleExamCallback(env,cid,mid,data){
   if(stage==='chapter_end'){p.chapter_end=selected.value;const sections=await examSections(env,p,p.chapter_end);if(!sections.length)return send(env,cid,`برای فصل «${p.chapter_end}» هیچ زیرمجموعه‌ای در بانک سؤال ثبت نشده است. فایل اکسل را بررسی کنید یا فصل دیگری انتخاب کنید.`);const startSame=p.chapter_end===p.chapter_start;if(startSame){const startSections=await examSections(env,p,p.chapter_start);const si=startSections.indexOf(p.section_start);const choices=sections.slice(Math.max(0,si));return examShow(env,cid,mid,`۴) زیرمجموعه پایانی فصل ${p.chapter_end} را انتخاب کنید:`,'section_end',choices.map(value=>({value,label:value||'بدون زیرمجموعه'})),p);}return examShow(env,cid,mid,`۴) زیرمجموعه پایانی فصل ${p.chapter_end} را انتخاب کنید:`,'section_end',sections.map(value=>({value,label:value||'بدون زیرمجموعه'})),p);}
   if(stage==='section_end'){
     p.section_end=selected.value;try{p.range_pairs=await examRangePairs(env,p);}catch(e){return send(env,cid,e.message||'محدوده معتبر نیست.');}p.chapter_range=[...new Set(p.range_pairs.map(x=>x.chapter))];
-    const scopeWhere=['grade=?','subject=?'],scopeArgs=[p.grade,p.subject];
-    if(Array.isArray(p.range_pairs))addExamPairFilter(scopeWhere,scopeArgs,p.range_pairs);
-    else if(Array.isArray(p.chapter_range)&&p.chapter_range.length)addExamChapterFilter(scopeWhere,scopeArgs,p.chapter_range);
-    const scopedRows=await env.DB.prepare(`SELECT id,chapter,section,difficulty,question,option1,option2,option3,option4 FROM quiz_questions WHERE ${scopeWhere.join(' AND ')}`).bind(...scopeArgs).all();
-    const scoped=filterExamRange(scopedRows.results||[],p);
-    const perLevel={};for(const level of ['آسان','متوسط','سخت'])perLevel[level]=uniqueQuestions(scoped.filter(x=>x.difficulty===level)).length;
-    const allCount=uniqueQuestions(scoped).length;
+    const groups=await examGroups(env,p.grade,p.subject);
+    const perLevel={};for(const level of ['آسان','متوسط','سخت'])perLevel[level]=examPool(groups,p,level).length;
+    const allCount=examPool(groups,p).length;
     const levels=[{value:'',label:`همه سطح‌ها · ${allCount} سؤال`},...['آسان','متوسط','سخت'].filter(level=>perLevel[level]>0).map(level=>({value:level,label:`${level} · ${perLevel[level]} سؤال`}))];
     return examShow(env,cid,mid,'سطح دشواری آزمون را انتخاب کنید:','difficulty',levels,p);
   }
   if(stage==='difficulty'){
     p.difficulty=selected.value;
-    const filters=['grade','subject','difficulty'],where=[],args=[];for(const f of filters){if(p[f]){where.push(`${f}=?`);args.push(p[f])}}
-    if(Array.isArray(p.range_pairs))addExamPairFilter(where,args,p.range_pairs);
-    else if(Array.isArray(p.chapter_range)&&p.chapter_range.length)addExamChapterFilter(where,args,p.chapter_range);
-    // شمارش سؤال‌ها نیز فقط در فصل‌های انتخاب‌شده انجام می‌شود.
-    const countRows=await env.DB.prepare(`SELECT id,chapter,section,question,option1,option2,option3,option4 FROM quiz_questions WHERE ${where.join(' AND ')}`).bind(...args).all();
-    const countCandidates=filterExamRange(countRows.results||[],p);
-    const available=uniqueQuestions(countCandidates).length;if(!available){await clearState(env,cid);return send(env,cid,'در این محدوده سؤالی با این سطح دشواری ثبت نشده است. دوباره آزمون را با سطح دیگری بسازید.');}
+    const available=examPool(await examGroups(env,p.grade,p.subject),p,p.difficulty).length;if(!available){await clearState(env,cid);return send(env,cid,'در این محدوده سؤالی با این سطح دشواری ثبت نشده است. دوباره آزمون را با سطح دیگری بسازید.');}
     const counts=[5,10,15,20].filter(n=>n<=available);if(available<5)counts.push(available);
     p.available=available;
     return examShow(env,cid,mid,`تعداد سؤال را انتخاب کنید.\n\nسؤال موجود در این محدوده: ${available}`,'count',counts.sort((a,b)=>a-b).map(n=>({value:n,label:`${n} سؤال`})),p);
@@ -821,7 +877,27 @@ if(st.action==='split_range_wait'&&txt){
   if(Number(m.document.file_size||0)>Number(env.MAX_UPLOAD_MB||40)*1024*1024)return send(env,cid,'حجم فایل از سقف مجاز بیشتر است.');
   return runProcessor(env,cid,'pdf2img',{file_id:m.document.file_id,file_size:Number(m.document.file_size||0)});
 }if(st.action==='translate_wait'&&txt){if(!(await active(env,cid)))return requireSub(env,cid);await clearState(env,cid);return translateAndSend(env,cid,txt)}if(txt)return send(env,cid,'برای استفاده از همیار، از دکمه‌های منو استفاده کنید.');if(m.document||m.photo)return send(env,cid,'ابتدا ابزار مربوط را از منو انتخاب کنید.')}
-async function stats(env){let q=async sql=>(await env.DB.prepare(sql).first())?.n||0;return {users:await q('SELECT COUNT(*) n FROM users'),new_today:await env.DB.prepare("SELECT COUNT(*) n FROM users WHERE date(created_at,'+3 hours','+30 minutes')=?").bind(faDate(new Date())).first().then(x=>x?.n||0),active_subscriptions:await q("SELECT COUNT(*) n FROM subscriptions WHERE is_active=1 AND julianday(expires_at)>julianday('now')"),inactive_subscriptions:await q("SELECT COUNT(*) n FROM users u LEFT JOIN subscriptions s USING(chat_id) WHERE s.chat_id IS NULL OR s.is_active=0 OR julianday(s.expires_at)<=julianday('now')"),pending_payments:await q("SELECT COUNT(*) n FROM payments WHERE status='pending'"),notes:await q('SELECT COUNT(*) n FROM notes'),activities:await q('SELECT COUNT(*) n FROM activity_log')}}
+async function stats(env){
+  const c=await env.DB.prepare("SELECT value FROM bot_settings WHERE key='stats_cache_v2'").first();
+  try{const v=JSON.parse(c?.value||'null');if(v&&Date.now()-v.at<120000)return v.data}catch{}
+  const data=await computeStats(env);
+  await env.DB.prepare(UPSERT_SETTING).bind('stats_cache_v2',JSON.stringify({at:Date.now(),data})).run();
+  return data;
+}
+async function computeStats(env){
+  const one=(sql,...a)=>env.DB.prepare(sql).bind(...a).first().then(x=>Number(x?.n||0));
+  const today=faDate(new Date());
+  const users=await one('SELECT COUNT(*) n FROM users');
+  // هر کاربر یک بار شمرده می‌شود، چه اشتراک عمومی/معلم داشته باشد چه اشتراک پایه.
+  const activeCount=await one("SELECT COUNT(*) n FROM (SELECT chat_id FROM subscriptions WHERE is_active=1 AND julianday(expires_at)>julianday('now') UNION SELECT chat_id FROM grade_subscriptions WHERE is_active=1 AND julianday(expires_at)>julianday('now')) a WHERE EXISTS(SELECT 1 FROM users u WHERE u.chat_id=a.chat_id)");
+  // مبالغ در جدول payments به تومان هستند؛ زمان درآمد، زمان تأیید پرداخت است.
+  const money=await env.DB.prepare("SELECT COALESCE(SUM(amount),0) total,COALESCE(SUM(CASE WHEN date(COALESCE(reviewed_at,created_at),'+3 hours','+30 minutes')=? THEN amount ELSE 0 END),0) today FROM payments WHERE status='approved'").bind(today).first();
+  return {revenue_total:Number(money?.total||0),revenue_today:Number(money?.today||0),users,
+    new_today:await one("SELECT COUNT(*) n FROM users WHERE date(created_at,'+3 hours','+30 minutes')=?",today),
+    active_subscriptions:activeCount,inactive_subscriptions:users-activeCount,
+    pending_payments:await one("SELECT COUNT(*) n FROM payments WHERE status='pending'"),
+    notes:await one('SELECT COUNT(*) n FROM notes'),activities:await one('SELECT MAX(id) n FROM activity_log')};
+}
 
 function normalizeQuestionHeader(value){
   return String(value??'').trim().toLowerCase().replace(/[يى]/g,'ی').replace(/ك/g,'ک').replace(/[٠-٩]/g,d=>String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))).replace(/[۰-۹]/g,d=>String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/[\s‌_\-]+/g,'').replace(/[()（）]/g,'');
@@ -1215,19 +1291,88 @@ async function uploadLessonNote(req,env){
   }catch(e){return json({error:'آپلود درسنامه کامل نشد: '+String(e.message||e).slice(0,200)},502)}
 }
 
+// ───── مهاجرت اشتراک از پنل مدیریت ─────
+const platformOf=id=>String(id).startsWith('telegram:')?'telegram':'soroush';
+async function adminAccountDetails(env,id){
+  const u=await env.DB.prepare('SELECT chat_id,first_name,username,phone,user_type,grade,role_selected,is_blocked,created_at,last_seen FROM users WHERE chat_id=?').bind(id).first();
+  if(!u)return null;
+  const [sub,grades,cool,linked]=await Promise.all([
+    env.DB.prepare('SELECT expires_at,is_active FROM subscriptions WHERE chat_id=?').bind(id).first(),
+    env.DB.prepare('SELECT grade,expires_at,is_active FROM grade_subscriptions WHERE chat_id=?').bind(id).all(),
+    env.DB.prepare('SELECT last_migrated_at FROM migration_cooldowns WHERE chat_id=?').bind(id).first(),
+    linkedChat(env,id)
+  ]);
+  const valid=r=>!!(r&&r.is_active&&Date.parse(r.expires_at)>Date.now());
+  const list=[...(sub?[{title:u.user_type==='teacher'?'اشتراک معلم':'اشتراک عمومی',...sub}]:[]),...(grades.results||[]).map(g=>({title:'پایه '+g.grade,...g}))].map(x=>({title:x.title,expires_at:x.expires_at,active:valid(x),days_left:valid(x)?Math.ceil((Date.parse(x.expires_at)-Date.now())/86400000):0}));
+  const until=cool?.last_migrated_at?Date.parse(cool.last_migrated_at)+7*86400000:0;
+  return {...u,platform:platformOf(id),subscriptions:list,has_active:list.some(x=>x.active),cooldown_until:until>Date.now()?new Date(until).toISOString():null,linked_to:linked};
+}
+async function adminMigrationCheck(env,source,target){
+  if(!source||!target)return {error:'شناسه مبدأ و مقصد را وارد کنید.'};
+  if(source===target)return {error:'مبدأ و مقصد نمی‌توانند یکسان باشند.'};
+  const [src,dst]=await Promise.all([adminAccountDetails(env,source),adminAccountDetails(env,target)]);
+  if(!src||!dst)return {error:(!src?'حساب مبدأ':'حساب مقصد')+' پیدا نشد. کاربر باید حداقل یک بار ربات را باز کرده باشد.'};
+  if(!src.has_active)return {error:'حساب مبدأ اشتراک فعال ندارد.',source:src,target:dst};
+  const warnings=[];
+  if(dst.has_active)warnings.push('اشتراک فعال فعلی حساب مقصد غیرفعال و با اشتراک مبدأ جایگزین می‌شود.');
+  if(src.user_type!==dst.user_type)warnings.push('نوع دو حساب متفاوت است (معلم/دانش‌آموز).');
+  else if(src.user_type==='student'&&src.grade!==dst.grade)warnings.push('پایه اصلی دو حساب متفاوت است.');
+  if(src.platform===dst.platform)warnings.push('هر دو حساب در یک پیام‌رسان هستند.');
+  if(dst.is_blocked)warnings.push('حساب مقصد مسدود است.');
+  if(src.linked_to===target)warnings.push('این دو حساب به هم متصل‌اند و از قبل اشتراک مشترک دارند.');
+  if(src.cooldown_until||dst.cooldown_until)warnings.push('محدودیت هفت‌روزه فعال است؛ برای ادامه باید آن را نادیده بگیرید.');
+  return {source:src,target:dst,warnings,cooldown:!!(src.cooldown_until||dst.cooldown_until)};
+}
+async function adminMigrate(env,b){
+  const source=String(b.source||'').trim(),target=String(b.target||'').trim(),reason=String(b.reason||'').trim().slice(0,300);
+  const check=await adminMigrationCheck(env,source,target);
+  if(check.error)return json({error:check.error},400);
+  if(!reason)return json({error:'دلیل مهاجرت را بنویسید.'},400);
+  if(check.cooldown&&!b.ignore_cooldown)return json({error:'محدودیت هفت‌روزه فعال است.'},409);
+  const t=now();
+  const snapshot={by_admin:true,reason,ignored_cooldown:check.cooldown,source_subscriptions:check.source.subscriptions,destination_subscriptions:check.target.subscriptions};
+  const off=(table,id)=>env.DB.prepare(`UPDATE ${table} SET is_active=0,updated_at=? WHERE chat_id=?`).bind(t,id);
+  const cool=id=>env.DB.prepare('INSERT INTO migration_cooldowns(chat_id,last_migrated_at) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET last_migrated_at=excluded.last_migrated_at').bind(id,t);
+  // همه دستورها در یک تراکنش اجرا می‌شوند: یا کامل انجام می‌شود یا هیچ.
+  await env.DB.batch([
+    env.DB.prepare('INSERT INTO subscription_migration_history(source_chat,target_chat,source_platform,target_platform,migrated_at,subscription_snapshot_json) VALUES(?,?,?,?,?,?)').bind(source,target,check.source.platform,check.target.platform,t,JSON.stringify(snapshot)),
+    off('subscriptions',target),off('grade_subscriptions',target),
+    env.DB.prepare('INSERT INTO subscriptions(chat_id,expires_at,is_active,reminded_3d,updated_at) SELECT ?,expires_at,is_active,0,? FROM subscriptions WHERE chat_id=? ON CONFLICT(chat_id) DO UPDATE SET expires_at=excluded.expires_at,is_active=excluded.is_active,reminded_3d=0,updated_at=excluded.updated_at').bind(target,t,source),
+    env.DB.prepare('INSERT INTO grade_subscriptions(chat_id,grade,expires_at,is_active,created_at,updated_at) SELECT ?,grade,expires_at,is_active,created_at,? FROM grade_subscriptions WHERE chat_id=? ON CONFLICT(chat_id,grade) DO UPDATE SET expires_at=excluded.expires_at,is_active=excluded.is_active,updated_at=excluded.updated_at').bind(target,t,source),
+    off('subscriptions',source),off('grade_subscriptions',source),
+    cool(source),cool(target)
+  ]);
+  await log(env,source,'admin_subscription_migrated_out',`target=${target}; reason=${reason}`);
+  await log(env,target,'admin_subscription_migrated_in',`source=${source}; reason=${reason}`);
+  let notified=null;
+  if(b.notify){const r=await Promise.all([send(env,source,'ℹ️ اشتراک این حساب توسط مدیریت همیار به حساب دیگر شما منتقل شد.'),send(env,target,'✅ اشتراک توسط مدیریت همیار به این حساب منتقل شد.')]);notified=r.map(x=>!!x?.ok);}
+  return json({ok:true,notified});
+}
+async function adminMigrationApi(req,env,url){
+  if(req.method==='POST'){let b;try{b=await req.json()}catch{return json({error:'درخواست نامعتبر است.'},400)}return adminMigrate(env,b);}
+  const find=String(url.searchParams.get('find')||'').trim().slice(0,80);
+  if(find){const q='%'+find+'%';const r=await env.DB.prepare('SELECT chat_id,first_name,username,phone,user_type,grade FROM users WHERE chat_id LIKE ? OR first_name LIKE ? OR username LIKE ? OR phone LIKE ? ORDER BY last_seen DESC LIMIT 15').bind(q,q,q,q).all();return json({items:r.results||[]});}
+  const source=String(url.searchParams.get('source')||'').trim(),target=String(url.searchParams.get('target')||'').trim();
+  if(source||target)return json(await adminMigrationCheck(env,source,target));
+  const h=await env.DB.prepare('SELECT * FROM subscription_migration_history ORDER BY id DESC LIMIT 50').all();
+  return json({history:h.results||[]});
+}
 async function adminApi(req,env,url){
   if(!env.ADMIN_DASHBOARD_KEY||req.headers.get('X-Admin-Key')!==env.ADMIN_DASHBOARD_KEY)return json({error:'دسترسی غیرمجاز'},401);
   const path=url.pathname.split('/').pop(),q='%'+(url.searchParams.get('q')||'').slice(0,80)+'%';
+  if(path==='subscription-migration')return adminMigrationApi(req,env,url);
   if(path==='question-bank-template'&&req.method==='GET')return new Response(null,{status:302,headers:{location:'/question-bank-template.xlsx'}});
   if(path==='notes-upload'&&req.method==='POST')return uploadLessonNote(req,env);
-  if(path==='questions-import'&&req.method==='POST')return importQuestionFile(req,env);
+  if(path==='questions-import'&&req.method==='POST'){const res=await importQuestionFile(req,env);await forceExamCatalogRefresh(env);return res;}
   if(path==='questions'&&req.method==='GET'){
-    const r=await env.DB.prepare("SELECT id,grade,subject,chapter,section,difficulty,question,correct_option,created_at FROM quiz_questions WHERE grade LIKE ? OR subject LIKE ? OR chapter LIKE ? OR section LIKE ? OR question LIKE ? ORDER BY id DESC LIMIT 200").bind(q,q,q,q,q).all();
-    const count=await env.DB.prepare('SELECT COUNT(*) AS n FROM quiz_questions').first();return json({items:r.results,total:count?.n||0});
+    const cols='SELECT id,grade,subject,chapter,section,difficulty,question,correct_option,created_at FROM quiz_questions';
+    const r=!url.searchParams.get('q')?await env.DB.prepare(cols+' ORDER BY id DESC LIMIT 200').all():await env.DB.prepare("SELECT id,grade,subject,chapter,section,difficulty,question,correct_option,created_at FROM quiz_questions WHERE grade LIKE ? OR subject LIKE ? OR chapter LIKE ? OR section LIKE ? OR question LIKE ? ORDER BY id DESC LIMIT 200").bind(q,q,q,q,q).all();
+    const total=(await examCatalogAll(env)).reduce((n,x)=>n+x.q.length,0);return json({items:r.results,total});
   }
   if(path==='question-filters'&&req.method==='GET'){
     const fields=['grade','subject','chapter','section','difficulty'],filters={};
-    for(let i=0;i<fields.length;i++){const f=fields[i],clauses=[],values=[];for(const prior of fields.slice(0,i)){const v=String(url.searchParams.get(prior)||'').trim();if(v){clauses.push(`${prior}=?`);values.push(v)}}const sql=`SELECT DISTINCT ${f} AS value FROM quiz_questions ${clauses.length?'WHERE '+clauses.join(' AND '):''} ORDER BY ${f}`;const rows=await env.DB.prepare(sql).bind(...values).all();filters[f]=(rows.results||[]).map(x=>x.value).filter(Boolean);if(f==='chapter')sortChapters(filters[f])}
+    let rows=await examCatalogAll(env);
+    for(const f of fields){filters[f]=[...new Set(rows.map(x=>x[f]).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'fa'));if(f==='chapter')sortChapters(filters[f]);const v=String(url.searchParams.get(f)||'').trim();if(v)rows=rows.filter(x=>x[f]===v)}
     return json({filters});
   }
   if(path==='exam-generate'&&req.method==='POST'){
@@ -1235,10 +1380,13 @@ async function adminApi(req,env,url){
     const fields=['grade','subject','chapter','section','difficulty'],selected={};for(const f of fields)selected[f]=String(body[f]||'').trim();
     if(!selected.grade||!selected.subject)return json({error:'انتخاب پایه و درس الزامی است.'},400);
     const count=Number(body.count||10),duration=Number(body.duration_minutes||30);if(!Number.isInteger(count)||count<1||count>20)return json({error:'تعداد سؤال باید بین ۱ تا ۲۰ باشد.'},400);if(!Number.isInteger(duration)||duration<1||duration>300)return json({error:'زمان آزمون باید بین ۱ تا ۳۰۰ دقیقه باشد.'},400);
-    const clauses=[],values=[];for(const f of fields){if(selected[f]){clauses.push(`${f}=?`);values.push(selected[f])}}
-    const rows=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE ${clauses.join(' AND ')}`).bind(...values).all();const pool=uniqueQuestions(rows.results||[]);
+    const groups=(await examGroups(env,selected.grade,selected.subject)).filter(x=>(!selected.chapter||x.chapter===selected.chapter)&&(!selected.section||x.section===selected.section));
+    const pool=examPool(groups,{},selected.difficulty);
     if(pool.length<count)return json({error:`برای این محدوده فقط ${pool.length} سؤال موجود است؛ تعداد درخواستی ${count} سؤال است.`,available:pool.length},422);
-    for(let i=pool.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[pool[i],pool[j]]=[pool[j],pool[i]]}const chosen=pool.slice(0,count),meta={...selected,duration_minutes:duration};const document=buildOfflineExamHtml(chosen,meta);
+    for(let i=pool.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[pool[i],pool[j]]=[pool[j],pool[i]]}const ids=pool.slice(0,count).map(x=>x.id);const found=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE id IN (${ids.map(()=>'?').join(',')})`).bind(...ids).all();
+    const byId=new Map((found.results||[]).map(x=>[Number(x.id),x])),chosen=ids.map(id=>byId.get(id)).filter(Boolean),meta={...selected,duration_minutes:duration};
+    if(chosen.length!==count){await forceExamCatalogRefresh(env);return json({error:'بانک سؤال تازه تغییر کرده است؛ دوباره تلاش کنید.'},409);}
+    const document=buildOfflineExamHtml(chosen,meta);
     await log(env,null,'offline_exam_generated',`grade=${selected.grade}; subject=${selected.subject}; count=${count}`);
     return new Response(document,{headers:{'content-type':'text/html; charset=utf-8','content-disposition':`attachment; filename="hamyar-exam.html"`,'cache-control':'no-store','x-exam-question-count':String(count)}});
   }
@@ -1252,7 +1400,7 @@ async function adminApi(req,env,url){
     const grade=String(b.grade||'').trim(),subject=String(b.subject||'').trim(),chapter=String(b.chapter||'').trim(),section=String(b.section||'').trim();
     if(!grade&&!subject&&!chapter&&!section)return json({error:'برای حذف گروهی حداقل یک فیلتر مشخص کنید.'},400);
     const clauses=[],args=[];for(const [k,v] of Object.entries({grade,subject,chapter,section}))if(v){clauses.push(k+'=?');args.push(v)}
-    const r=await env.DB.prepare('DELETE FROM quiz_questions WHERE '+clauses.join(' AND ')).bind(...args).run();await log(env,null,'question_bulk_deleted',JSON.stringify({grade,subject,chapter,section,count:r.meta?.changes||0}));return json({ok:true,deleted:r.meta?.changes||0});
+    const r=await env.DB.prepare('DELETE FROM quiz_questions WHERE '+clauses.join(' AND ')).bind(...args).run();await log(env,null,'question_bulk_deleted',JSON.stringify({grade,subject,chapter,section,count:r.meta?.changes||0}));await forceExamCatalogRefresh(env);return json({ok:true,deleted:r.meta?.changes||0});
   }
   if(path==='withdrawals'&&req.method==='GET'){const r=await env.DB.prepare("SELECT w.id,w.chat_id,w.amount,w.full_card_number,w.cardholder_name,w.status,w.created_at,w.reviewed_at,w.receipt_sent_at,u.first_name,u.username FROM withdrawals w LEFT JOIN users u USING(chat_id) ORDER BY CASE WHEN w.status='pending' THEN 0 WHEN w.status='paid_pending_send' THEN 1 ELSE 2 END,w.id DESC LIMIT 300").all();return json({items:r.results||[]})}
   if(path==='withdrawal-action'&&req.method==='POST'){
@@ -1372,8 +1520,8 @@ async function adminApi(req,env,url){
     let r=await env.DB.prepare('SELECT created_at,chat_id,event,detail,severity FROM activity_log WHERE chat_id LIKE ? OR event LIKE ? OR detail LIKE ? ORDER BY id DESC LIMIT 200').bind(q,q,q).all();
     rows=r.results.map(x=>[x.created_at,x.chat_id,x.event,x.detail,x.severity]);
   }else if(path==='users'){
-    let r=await env.DB.prepare('SELECT u.chat_id,u.first_name,u.username,u.user_type,u.grade,u.field,s.expires_at,u.last_seen,COALESCE(u.referral_credit,0) referral_credit,s.is_active FROM users u LEFT JOIN subscriptions s USING(chat_id) WHERE u.chat_id LIKE ? OR u.first_name LIKE ? OR u.username LIKE ? ORDER BY u.created_at DESC LIMIT 200').bind(q,q,q).all();
-    rows=r.results.map(x=>[x.chat_id,x.first_name,x.username,x.user_type,x.grade,x.field,x.expires_at||'—',x.last_seen||'—',x.referral_credit,x.is_active? 'فعال':'غیرفعال']);
+    let r=await env.DB.prepare(`SELECT u.chat_id,u.first_name,u.username,u.user_type,u.grade,u.field,s.expires_at,u.last_seen,COALESCE(u.referral_credit,0) referral_credit,(COALESCE(s.is_active=1 AND julianday(s.expires_at)>julianday('now'),0) OR EXISTS(SELECT 1 FROM grade_subscriptions g WHERE g.chat_id=u.chat_id AND g.is_active=1 AND julianday(g.expires_at)>julianday('now'))) AS is_active,(SELECT MAX(g.expires_at) FROM grade_subscriptions g WHERE g.chat_id=u.chat_id AND g.is_active=1) AS grade_expires FROM users u LEFT JOIN subscriptions s USING(chat_id) WHERE u.chat_id LIKE ? OR u.first_name LIKE ? OR u.username LIKE ? ORDER BY u.created_at DESC LIMIT 200`).bind(q,q,q).all();
+    rows=r.results.map(x=>[x.chat_id,x.first_name,x.username,x.user_type,x.grade,x.field,[x.expires_at,x.grade_expires].filter(Boolean).sort().at(-1)||'—',x.last_seen||'—',x.referral_credit,x.is_active? 'فعال':'غیرفعال']);
   }else if(path==='payments'){
     let r=await env.DB.prepare('SELECT id,chat_id,amount,status,created_at,gateway,payment_ref,tracking_code,transaction_id,bale_chat_id FROM payments WHERE chat_id LIKE ? OR status LIKE ? OR tracking_code LIKE ? OR transaction_id LIKE ? ORDER BY id DESC LIMIT 200').bind(q,q,q,q).all();
     rows=r.results.map(x=>[x.id,x.chat_id,x.amount,x.status,x.created_at,x.gateway,x.payment_ref||'',x.tracking_code||'',x.transaction_id||'',x.bale_chat_id||'']);
@@ -1423,18 +1571,28 @@ async function tick(env){
   const budget=Number(env.SUBREQ_BUDGET||45);
   let room=()=>Math.max(0,budget-(env.__calls||0)-1);
   const today=faDate(new Date());
-  if(room()>0){
+  const setting=async k=>(await env.DB.prepare('SELECT value FROM bot_settings WHERE key=?').bind(k).first())?.value||'';
+  const save=(k,v)=>env.DB.prepare(UPSERT_SETTING).bind(k,v).run();
+  if(room()>0&&(await setting('reminder_done'))!==today){
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_subscriptions_reminder ON subscriptions(is_active,reminded_3d)').run();
     const target=faDate(new Date(Date.now()+3*86400000));
     const due=await env.DB.prepare("SELECT s.chat_id FROM subscriptions s WHERE s.is_active=1 AND s.reminded_3d=0 AND date(s.expires_at,'+3 hours','+30 minutes')=? LIMIT ?").bind(target,room()).all();
+    if(!due.results.length)await save('reminder_done',today);
     await Promise.all(due.results.map(async x=>{const r=await send(env,x.chat_id,'⏰ فقط ۳ روز تا پایان اشتراک همیار باقی مانده است.');if(r?.ok)await env.DB.prepare('UPDATE subscriptions SET reminded_3d=1 WHERE chat_id=?').bind(x.chat_id).run()}));
   }
   const n=room();if(n<=0)return;
-  const users=await env.DB.prepare("SELECT u.chat_id FROM users u WHERE u.is_approved=1 AND u.is_blocked=0 AND NOT EXISTS(SELECT 1 FROM daily_sends d WHERE d.chat_id=u.chat_id AND d.send_date=? AND d.kind='morning') LIMIT ?").bind(today,n).all();
-  if(!users.results.length)return;
+  // نشانگر پیشرفت: هر کاربر فقط یک بار خوانده می‌شود و پس از پایان، تا فردا هیچ خواندنی نداریم.
+  let st={};try{st=JSON.parse(await setting('morning_state')||'{}')}catch{}
+  if(st.date!==today)st={date:today,cursor:'',done:false};
+  if(st.done)return;
+  const users=await env.DB.prepare("SELECT u.chat_id,EXISTS(SELECT 1 FROM daily_sends d WHERE d.chat_id=u.chat_id AND d.send_date=? AND d.kind='morning') AS sent FROM users u WHERE u.chat_id>? AND u.is_approved=1 AND u.is_blocked=0 ORDER BY u.chat_id LIMIT ?").bind(today,st.cursor,n).all();
+  if(!users.results.length){st.done=true;return save('morning_state',JSON.stringify(st));}
+  st.cursor=users.results.at(-1).chat_id;await save('morning_state',JSON.stringify(st));
+  const todo=users.results.filter(u=>!u.sent);if(!todo.length)return;
   const mot=await env.DB.prepare('SELECT text FROM daily_motivation_content WHERE send_date=?').bind(today).first();
-  const fallbackMot=await env.DB.prepare('SELECT text FROM motivations ORDER BY display_order,id LIMIT 1').first();
+  const fallbackMot=mot?null:await env.DB.prepare('SELECT text FROM motivations ORDER BY display_order,id LIMIT 1').first();
   const text='🌱 پیام انگیزشی امروز\n\n'+(mot?.text||fallbackMot?.text||'هر روز فرصتی تازه برای پیشرفت است.');
-  const sent=await Promise.all(users.results.map(async u=>({chat_id:u.chat_id,result:await send(env,u.chat_id,text)})));
+  const sent=await Promise.all(todo.map(async u=>({chat_id:u.chat_id,result:await send(env,u.chat_id,text)})));
   const successful=sent.filter(x=>x.result?.ok);
   if(successful.length)await env.DB.batch(successful.map(u=>env.DB.prepare("INSERT OR IGNORE INTO daily_sends(chat_id,send_date,kind) VALUES(?,?,'morning')").bind(u.chat_id,today)));
 }
