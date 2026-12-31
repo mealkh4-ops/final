@@ -379,13 +379,13 @@ function uniqueQuestions(rows){const seen=new Set(),out=[];for(const q of rows){
 // یکسان‌سازی متن‌های اکسل؛ فاصله انتهایی، نیم‌فاصله و تفاوت حروف عربی/فارسی
 // نباید باعث شود گزینه‌ای که کاربر انتخاب کرده در مرحله ساخت محدوده پیدا نشود.
 function examKey(value){return String(value??'').normalize('NFKC').replace(/[يى]/g,'ی').replace(/ك/g,'ک').replace(/[\u0640]/g,'').replace(/[\u200c\u200f\ufeff]/g,' ').replace(/\s+/g,' ').trim();}
-// خواندن جفت‌های فصل/بخش از بانک و تطبیق متن در JavaScript؛
-// مقایسه مستقیم SQLite در برابر نیم‌فاصله، ي/ی، ك/ک و نویسه‌های نامرئی قابل اتکا نیست.
+// فقط محدوده همان پایه و درس خوانده می‌شود؛ نسخه قبلی کل بانک سؤال را GROUP BY می‌کرد.
+// ایندکس idx_quiz_questions_scope با grade و subject شروع می‌شود و این Query را محدود می‌کند.
 async function examScopePairs(env,p){
- const r=await env.DB.prepare("SELECT grade,subject,chapter,COALESCE(section,'') AS section,MIN(id) AS first_id FROM quiz_questions GROUP BY grade,subject,chapter,COALESCE(section,'') ORDER BY first_id").all();
- const g=examKey(p.grade),s=examKey(p.subject);
+ const g=String(p.grade??'').trim(),s=String(p.subject??'').trim();
+ if(!g||!s)return [];
+ const r=await env.DB.prepare("SELECT chapter,COALESCE(section,'') AS section,MIN(id) AS first_id FROM quiz_questions WHERE grade=? AND subject=? GROUP BY chapter,COALESCE(section,'') ORDER BY first_id").bind(g,s).all();
  return (r.results||[])
-  .filter(x=>examKey(x.grade)===g&&examKey(x.subject)===s)
   .map(x=>({chapter:String(x.chapter??''),section:String(x.section??''),first_id:Number(x.first_id||0)}))
   .filter(x=>x.chapter);
 }
@@ -406,7 +406,30 @@ async function examRangePairs(env,p){
  }
  return pairs.slice(start,end+1);
 }
-function addExamPairFilter(where,args,pairs){if(!Array.isArray(pairs)||!pairs.length)return;where.push('('+pairs.map(()=>'(chapter=? AND section=?)').join(' OR ')+')');for(const x of pairs)args.push(x.chapter,x.section);}
+// برای محدوده‌های طولانی، به جای ORهای متعدد، ابتدا فقط فصل‌های لازم را با IN محدود می‌کنیم.
+// تطبیق دقیق جفت فصل/بخش پس از دریافت ردیف‌های همین فصل‌ها انجام می‌شود تا نرمال‌سازی فارسی حفظ شود.
+function addExamPairFilter(where,args,pairs){
+ if(!Array.isArray(pairs))return;
+ if(!pairs.length){where.push('1=0');return;}
+ const chapters=[...new Set(pairs.map(x=>String(x.chapter??'').trim()).filter(Boolean))];
+ if(!chapters.length){where.push('1=0');return;}
+ where.push(`chapter IN (${chapters.map(()=>'?').join(',')})`);args.push(...chapters);
+}
+function addExamChapterFilter(where,args,chapters){
+ const list=[...new Set((chapters||[]).map(x=>String(x??'').trim()).filter(Boolean))];
+ if(!list.length){where.push('1=0');return;}
+ where.push(`chapter IN (${list.map(()=>'?').join(',')})`);args.push(...list);
+}
+function filterExamRange(rows,p){
+ if(Array.isArray(p.range_pairs)&&p.range_pairs.length){
+  const pairSet=new Set(p.range_pairs.map(x=>examKey(x.chapter)+'\u0001'+examKey(x.section)));
+  return rows.filter(x=>pairSet.has(examKey(x.chapter)+'\u0001'+examKey(x.section)));
+ }
+ const range=Array.isArray(p.chapter_range)?p.chapter_range:[];
+ if(range.length){const set=new Set(range.map(examKey));return rows.filter(x=>set.has(examKey(x.chapter)));}
+ if(p.chapter)return rows.filter(x=>examKey(x.chapter)===examKey(p.chapter));
+ return rows;
+}
 async function examShow(env,cid,mid,title,stage,options,payload){
   if(!options.length){await clearState(env,cid);return send(env,cid,'برای این محدوده هنوز سؤالی در بانک همیار ثبت نشده است. لطفاً محدوده دیگری انتخاب کنید.');}
   await state(env,cid,'exam_flow',{...payload,stage,options});
@@ -418,11 +441,13 @@ async function examStart(env,cid,mid,teacherFormat=''){
 async function examGenerateForStudent(env,cid,p,count,duration,flowMessageId=null){
   count=Number(count);duration=Number(duration);if(!Number.isInteger(count)||count<1||count>20)throw Error('تعداد سؤال باید بین ۱ تا ۲۰ باشد.');const u=await user(env,cid);const isTeacher=u?.user_type==='teacher';const printMode=isTeacher&&p.output_format==='print';if(!printMode&&(!Number.isInteger(duration)||duration<0||duration>300))throw Error('زمان آزمون معتبر نیست.');
   const fields=['grade','subject','difficulty'],clauses=[],values=[];for(const f of fields){const v=String(p[f]||'').trim();if(v){clauses.push(`${f}=?`);values.push(v)}}
-  const range=Array.isArray(p.chapter_range)?p.chapter_range:[];
   if(!clauses.some(x=>x.startsWith('grade='))||!clauses.some(x=>x.startsWith('subject=')))throw Error('محدوده آزمون ناقص است.');
-  // بازه فصل/بخش را در JS فیلتر می‌کنیم تا برای بانک‌های بزرگ، SQL از سقف متغیرهای D1 عبور نکند.
+  if(Array.isArray(p.range_pairs))addExamPairFilter(clauses,values,p.range_pairs);
+  else if(Array.isArray(p.chapter_range)&&p.chapter_range.length)addExamChapterFilter(clauses,values,p.chapter_range);
+  else if(p.chapter)addExamChapterFilter(clauses,values,[p.chapter]);
+  // فقط ردیف‌های فصل‌های انتخاب‌شده از D1 خوانده می‌شوند؛ نه تمام سؤال‌های پایه و درس.
   const result=await env.DB.prepare(`SELECT id,grade,subject,chapter,section,difficulty,question,option1,option2,option3,option4,correct_option,explanation FROM quiz_questions WHERE ${clauses.join(' AND ')}`).bind(...values).all();
-  let candidateRows=result.results||[];if(Array.isArray(p.range_pairs)&&p.range_pairs.length){const pairSet=new Set(p.range_pairs.map(x=>examKey(x.chapter)+'\u0001'+examKey(x.section)));candidateRows=candidateRows.filter(x=>pairSet.has(examKey(x.chapter)+'\u0001'+examKey(x.section)));}else if(range.length){const rangeSet=new Set(range.map(examKey));candidateRows=candidateRows.filter(x=>rangeSet.has(examKey(x.chapter)));}else if(p.chapter){candidateRows=candidateRows.filter(x=>examKey(x.chapter)===examKey(p.chapter));}
+  const candidateRows=filterExamRange(result.results||[],p);
   const pool=uniqueQuestions(candidateRows);
   if(pool.length<count){await deleteChatMessage(env,cid,flowMessageId);const opts=[...new Set([Math.min(5,pool.length),Math.min(10,pool.length),Math.min(15,pool.length),Math.min(20,pool.length)])].filter(n=>n>0);await examShow(env,cid,null,`در این بازه فقط ${pool.length} سؤال موجود است؛ تعداد دیگری انتخاب کنید:`,'count',opts.map(n=>({value:n,label:`${n} سؤال`})),{...p,available:pool.length,duration_minutes:duration});return;}
   const isTrial=!printMode&&!(await active(env,cid));let trialClaimed=false;const date=faDate(new Date());const quota=await env.DB.prepare("INSERT INTO daily_exam_usage(chat_id,usage_date,exam_count) VALUES(?,?,1) ON CONFLICT(chat_id,usage_date) DO UPDATE SET exam_count=exam_count+1 WHERE exam_count<10").bind(String(cid),date).run();if(!(quota.meta?.changes>0)){const used=await env.DB.prepare('SELECT exam_count FROM daily_exam_usage WHERE chat_id=? AND usage_date=?').bind(String(cid),date).first();throw Error(`سهمیه روزانه شما تکمیل شده است (${Number(used?.exam_count||10)} از ۱۰ آزمون). فردا دوباره تلاش کنید.`)}if(isTrial){trialClaimed=await claimExamTrial(env,cid);if(!trialClaimed){await env.DB.prepare('UPDATE daily_exam_usage SET exam_count=MAX(0,exam_count-1) WHERE chat_id=? AND usage_date=?').bind(String(cid),date).run();throw Error('سهمیه دو آزمون آزمایشی شما به پایان رسیده است. برای ساخت آزمون بیشتر، اشتراک تهیه کنید.')}}
@@ -457,10 +482,11 @@ async function handleExamCallback(env,cid,mid,data){
   if(stage==='chapter_end'){p.chapter_end=selected.value;const sections=await examSections(env,p,p.chapter_end);if(!sections.length)return send(env,cid,`برای فصل «${p.chapter_end}» هیچ زیرمجموعه‌ای در بانک سؤال ثبت نشده است. فایل اکسل را بررسی کنید یا فصل دیگری انتخاب کنید.`);const startSame=p.chapter_end===p.chapter_start;if(startSame){const startSections=await examSections(env,p,p.chapter_start);const si=startSections.indexOf(p.section_start);const choices=sections.slice(Math.max(0,si));return examShow(env,cid,mid,`۴) زیرمجموعه پایانی فصل ${p.chapter_end} را انتخاب کنید:`,'section_end',choices.map(value=>({value,label:value||'بدون زیرمجموعه'})),p);}return examShow(env,cid,mid,`۴) زیرمجموعه پایانی فصل ${p.chapter_end} را انتخاب کنید:`,'section_end',sections.map(value=>({value,label:value||'بدون زیرمجموعه'})),p);}
   if(stage==='section_end'){
     p.section_end=selected.value;try{p.range_pairs=await examRangePairs(env,p);}catch(e){return send(env,cid,e.message||'محدوده معتبر نیست.');}p.chapter_range=[...new Set(p.range_pairs.map(x=>x.chapter))];
-    const scopedRows=await env.DB.prepare('SELECT id,chapter,section,difficulty,question,option1,option2,option3,option4 FROM quiz_questions WHERE grade=? AND subject=?').bind(p.grade,p.subject).all();
-    let scoped=scopedRows.results||[];
-    if(Array.isArray(p.range_pairs)&&p.range_pairs.length){const pairSet=new Set(p.range_pairs.map(x=>examKey(x.chapter)+'\u0001'+examKey(x.section)));scoped=scoped.filter(x=>pairSet.has(examKey(x.chapter)+'\u0001'+examKey(x.section)));}
-    else if(Array.isArray(p.chapter_range)&&p.chapter_range.length){const chapterSet=new Set(p.chapter_range.map(examKey));scoped=scoped.filter(x=>chapterSet.has(examKey(x.chapter)));}
+    const scopeWhere=['grade=?','subject=?'],scopeArgs=[p.grade,p.subject];
+    if(Array.isArray(p.range_pairs))addExamPairFilter(scopeWhere,scopeArgs,p.range_pairs);
+    else if(Array.isArray(p.chapter_range)&&p.chapter_range.length)addExamChapterFilter(scopeWhere,scopeArgs,p.chapter_range);
+    const scopedRows=await env.DB.prepare(`SELECT id,chapter,section,difficulty,question,option1,option2,option3,option4 FROM quiz_questions WHERE ${scopeWhere.join(' AND ')}`).bind(...scopeArgs).all();
+    const scoped=filterExamRange(scopedRows.results||[],p);
     const perLevel={};for(const level of ['آسان','متوسط','سخت'])perLevel[level]=uniqueQuestions(scoped.filter(x=>x.difficulty===level)).length;
     const allCount=uniqueQuestions(scoped).length;
     const levels=[{value:'',label:`همه سطح‌ها · ${allCount} سؤال`},...['آسان','متوسط','سخت'].filter(level=>perLevel[level]>0).map(level=>({value:level,label:`${level} · ${perLevel[level]} سؤال`}))];
@@ -469,9 +495,11 @@ async function handleExamCallback(env,cid,mid,data){
   if(stage==='difficulty'){
     p.difficulty=selected.value;
     const filters=['grade','subject','difficulty'],where=[],args=[];for(const f of filters){if(p[f]){where.push(`${f}=?`);args.push(p[f])}}
-    // شمارش بر اساس همان فیلتر JS انجام می‌شود؛ از ساخت OR بزرگ و عبور از سقف متغیرهای SQLite جلوگیری می‌کند.
+    if(Array.isArray(p.range_pairs))addExamPairFilter(where,args,p.range_pairs);
+    else if(Array.isArray(p.chapter_range)&&p.chapter_range.length)addExamChapterFilter(where,args,p.chapter_range);
+    // شمارش سؤال‌ها نیز فقط در فصل‌های انتخاب‌شده انجام می‌شود.
     const countRows=await env.DB.prepare(`SELECT id,chapter,section,question,option1,option2,option3,option4 FROM quiz_questions WHERE ${where.join(' AND ')}`).bind(...args).all();
-    let countCandidates=countRows.results||[];if(Array.isArray(p.range_pairs)&&p.range_pairs.length){const pairSet=new Set(p.range_pairs.map(x=>examKey(x.chapter)+'\u0001'+examKey(x.section)));countCandidates=countCandidates.filter(x=>pairSet.has(examKey(x.chapter)+'\u0001'+examKey(x.section)));}else if(Array.isArray(p.chapter_range)&&p.chapter_range.length){const chapterSet=new Set(p.chapter_range.map(examKey));countCandidates=countCandidates.filter(x=>chapterSet.has(examKey(x.chapter)));}
+    const countCandidates=filterExamRange(countRows.results||[],p);
     const available=uniqueQuestions(countCandidates).length;if(!available){await clearState(env,cid);return send(env,cid,'در این محدوده سؤالی با این سطح دشواری ثبت نشده است. دوباره آزمون را با سطح دیگری بسازید.');}
     const counts=[5,10,15,20].filter(n=>n<=available);if(available<5)counts.push(available);
     p.available=available;
